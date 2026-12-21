@@ -126,6 +126,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 </div>
 
 <script src="assets/mqtt.min.js"></script>
+<script src="assets/drone-sprites.js"></script>
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "./assets/vision_bundle.mjs";
 const $ = id => document.getElementById(id);
@@ -528,7 +529,12 @@ function makeDroneSprite(flash,elite){
     if(!flash){ x.fillStyle="#ffd166"; x.beginPath(); x.arc(sx*40,-60,3,0,7); x.fill(); } });
   return c;
 }
-const droneSprite=makeDroneSprite(false), droneFlash=makeDroneSprite(true), droneElite=makeDroneSprite(false,true);
+let droneSprite=makeDroneSprite(false), droneFlash=makeDroneSprite(true), droneElite=makeDroneSprite(false,true);
+let dronePNG=false; /* greenscreen-keyed sprite v1 */
+function whiteSilhouette(img){ const c=document.createElement("canvas"); c.width=img.naturalWidth; c.height=img.naturalHeight;
+  const x=c.getContext("2d"); x.drawImage(img,0,0); x.globalCompositeOperation="source-in"; x.fillStyle="#ffffff"; x.fillRect(0,0,c.width,c.height); return c; }
+[[window.DRONE_PNG,v=>droneSprite=v,true],[window.DRONE_ELITE_PNG,v=>droneElite=v,false]].forEach(([src,set,isMain])=>{
+  if(!src)return; const img=new Image(); img.onload=()=>{ set(img); if(isMain){ droneFlash=whiteSilhouette(img); dronePNG=true; } }; img.src=src; });
 const FX={parts:[],tracers:[],rings:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0};
 function burst(x,y,n,colors,spd,life,size,grav=0){
   for(let i=0;i<n;i++){ const a=Math.random()*6.283,v=spd*(.3+Math.random());
@@ -612,12 +618,17 @@ function drawDrones(ctx){
     const bobY=Math.sin(now/280+d.wy)*d.r*.06;
     const size=d.r*3.1, tilt=Math.max(-.35,Math.min(.35,(d.kvx||0)*.02))+Math.sin(now/420+d.wp)*.05;
     ctx.save(); ctx.translate(p.x,p.y+bobY); ctx.rotate(tilt);
-    ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-size/2,-size/2,size,size);
-    // spinning rotor arcs
-    ctx.strokeStyle="rgba(235,245,252,.55)"; ctx.lineWidth=Math.max(1.4,d.r*.045);
-    [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sy],i)=>{
-      const a=now/22+i*1.7;
-      ctx.beginPath(); ctx.ellipse(sx*size*.344,sy*size*.227,size*.165,size*.05,0,a,a+2.1); ctx.stroke(); });
+    if(dronePNG){ const w=size*1.5,h=w*385/640;
+      ctx.shadowColor="rgba(0,0,0,.45)"; ctx.shadowBlur=18; ctx.shadowOffsetY=10;
+      ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-w/2,-h/2,w,h);
+      ctx.shadowColor="transparent"; ctx.shadowBlur=0; ctx.shadowOffsetY=0;
+    } else {
+      ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-size/2,-size/2,size,size);
+      ctx.strokeStyle="rgba(235,245,252,.55)"; ctx.lineWidth=Math.max(1.4,d.r*.045);
+      [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sy],i)=>{
+        const a=now/22+i*1.7;
+        ctx.beginPath(); ctx.ellipse(sx*size*.344,sy*size*.227,size*.165,size*.05,0,a,a+2.1); ctx.stroke(); });
+    }
     ctx.restore();
     if(d.hp>1){ ctx.fillStyle="rgba(0,0,0,.45)"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44,6);
       ctx.fillStyle="#ff5a3c"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44*d.hp/2,6); }
