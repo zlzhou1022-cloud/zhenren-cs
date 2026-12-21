@@ -775,7 +775,7 @@ function whiteSilhouette(img){ const c=document.createElement("canvas"); c.width
   const x=c.getContext("2d"); x.drawImage(img,0,0); x.globalCompositeOperation="source-in"; x.fillStyle="#ffffff"; x.fillRect(0,0,c.width,c.height); return c; }
 [[window.DRONE_PNG,v=>droneSprite=v,true],[window.DRONE_ELITE_PNG,v=>droneElite=v,false]].forEach(([src,set,isMain])=>{
   if(!src)return; const img=new Image(); img.onload=()=>{ set(img); if(isMain){ droneFlash=whiteSilhouette(img); dronePNG=true; } }; img.src=src; });
-const FX={parts:[],tracers:[],rings:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0};
+const FX={parts:[],tracers:[],rings:[],fireballs:[],debris:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0};
 function burst(x,y,n,colors,spd,life,size,grav=0){
   for(let i=0;i<n;i++){ const a=Math.random()*6.283,v=spd*(.3+Math.random());
     FX.parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-40,life:life*(.5+Math.random()),
@@ -815,6 +815,22 @@ function drawFX(ctx,dt){
   for(const r of FX.rings){ const k=(now-r.at)/380;
     ctx.strokeStyle=`rgba(255,200,120,${.8*(1-k)})`; ctx.lineWidth=5*(1-k)+1;
     ctx.beginPath(); ctx.arc(r.x,r.y,14+k*r.max,0,7); ctx.stroke(); }
+  // fireballs (concept-art explosion core)
+  FX.fireballs=FX.fireballs.filter(f=>now-f.at<420);
+  for(const f of FX.fireballs){ const k=(now-f.at)/420, r=f.max*(0.25+0.75*k);
+    const fg=ctx.createRadialGradient(f.x,f.y,2,f.x,f.y,r);
+    fg.addColorStop(0,`rgba(255,246,220,${.95*(1-k)})`);
+    fg.addColorStop(.35,`rgba(255,170,60,${.85*(1-k)})`);
+    fg.addColorStop(.7,`rgba(255,80,30,${.55*(1-k)})`);
+    fg.addColorStop(1,"rgba(180,40,10,0)");
+    ctx.fillStyle=fg; ctx.beginPath(); ctx.arc(f.x,f.y,r,0,7); ctx.fill(); }
+  // tumbling debris chunks
+  FX.debris=FX.debris.filter(p=>(p.life-=dt)>0);
+  for(const p of FX.debris){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=780*dt; p.rot+=p.vr*dt;
+    ctx.save(); ctx.translate(p.x,p.y); ctx.rotate(p.rot);
+    ctx.globalAlpha=Math.max(0,Math.min(1,p.life/.35)); ctx.fillStyle=p.c;
+    ctx.fillRect(-p.s/2,-p.s/4,p.s,p.s/2); ctx.restore(); }
+  ctx.globalAlpha=1;
   // particles
   FX.parts=FX.parts.filter(p=>(p.life-=dt)>0);
   for(const p of FX.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=p.g*dt;
@@ -844,7 +860,7 @@ function nextWave(){ solo.wave++; solo.toSpawn=3+solo.wave; solo.spawnAt=Date.no
 function spawnDrone(){
   const ef=effHalfFov();
   solo.drones.push({wy:CAM.yaw+(Math.random()-.5)*2*(ef.h+5),wp:CAM.pitch+(Math.random()-.5)*2*Math.max(6,ef.v*.65),
-    r:16,hp:solo.wave>=3?2:1,elite:solo.wave>=3,
+    r:16,hp:solo.wave>=3?2:1,maxHp:solo.wave>=3?2:1,elite:solo.wave>=3,lastSmoke:0,lastSpark:0,
     vx:(Math.random()-.5)*.05,vy:(Math.random()-.5)*.025,
     grow:.016+Math.random()*.012+solo.wave*.0015,hitFlash:0});
 }
@@ -856,8 +872,19 @@ function drawDrones(ctx){
   for(const d of solo.drones){
     const p=project(d.wy,d.wp);
     if(!p.on){ drawEdgeArrow(ctx,p.x,p.y); continue; }
-    const bobY=Math.sin(now/280+d.wy)*d.r*.06;
-    const size=d.r*3.1, tilt=Math.max(-.35,Math.min(.35,(d.kvx||0)*.02))+Math.sin(now/420+d.wp)*.05;
+    const damaged=d.hp<d.maxHp;  // persistent damage state (concept art)
+    const sputter=damaged?(Math.sin(now/47+d.wy*3)>.72?d.r*.16:0):0; // rotor sputter dips
+    const bobY=Math.sin(now/280+d.wy)*d.r*.06+sputter;
+    const size=d.r*3.1, tilt=Math.max(-.35,Math.min(.35,(d.kvx||0)*.02))
+      +Math.sin(now/420+d.wp)*.05
+      +(damaged?.16+Math.sin(now/130+d.wy)*.09:0);  // listing + wobble when damaged
+    if(damaged&&now-d.lastSmoke>90){ d.lastSmoke=now;  // smoke trail
+      FX.parts.push({x:p.x+(Math.random()-.5)*d.r,y:p.y-d.r*.5,
+        vx:(Math.random()-.5)*22,vy:-46-Math.random()*30,
+        life:.9,max:.9,c:"rgba(70,76,84,.55)",s:d.r*.22,g:-30}); }
+    if(damaged&&now-d.lastSpark>260+Math.random()*300){ d.lastSpark=now;  // electrical sparks
+      burst(p.x+(Math.random()-.5)*d.r*1.4,p.y+(Math.random()-.5)*d.r,5,
+        ["#ffe27a","#ffffff","#ff9f43"],190,.28,2.2,420); }
     ctx.save(); ctx.translate(p.x,p.y+bobY); ctx.rotate(tilt);
     if(dronePNG){ const w=size*1.5,h=w*385/640;
       ctx.shadowColor="rgba(0,0,0,.45)"; ctx.shadowBlur=18; ctx.shadowOffsetY=10;
@@ -870,9 +897,18 @@ function drawDrones(ctx){
         const a=now/22+i*1.7;
         ctx.beginPath(); ctx.ellipse(sx*size*.344,sy*size*.227,size*.165,size*.05,0,a,a+2.1); ctx.stroke(); });
     }
+    if(damaged){ const pulse=.22+.14*Math.sin(now/110);  // hot damaged core glow
+      const gg=ctx.createRadialGradient(0,0,2,0,0,size*.42);
+      gg.addColorStop(0,`rgba(255,70,40,${pulse})`); gg.addColorStop(1,"rgba(255,70,40,0)");
+      ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(0,0,size*.42,0,7); ctx.fill(); }
     ctx.restore();
-    if(d.hp>1){ ctx.fillStyle="rgba(0,0,0,.45)"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44,6);
-      ctx.fillStyle="#ff5a3c"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44*d.hp/2,6); }
+    // segmented HP pips: one segment per max HP, stays visible until death
+    { const segW=20,gap=4,total=d.maxHp*segW+(d.maxHp-1)*gap;
+      const x0=p.x-total/2,y0=p.y-d.r*1.62;
+      for(let i=0;i<d.maxHp;i++){
+        ctx.fillStyle="rgba(0,0,0,.5)"; ctx.fillRect(x0+i*(segW+gap)-1,y0-1,segW+2,8);
+        ctx.fillStyle=i<d.hp?(d.elite?"#ffd166":"#ff5a3c"):"rgba(255,255,255,.16)";
+        ctx.fillRect(x0+i*(segW+gap),y0,segW,6); } }
   }
   drawFX(ctx,1/60);
   ctx.restore();
@@ -898,10 +934,16 @@ function soloShoot(tx,ty){
     FX.combo=(now<FX.comboUntil)?FX.combo+1:1; FX.comboUntil=now+2600;
     const pts=Math.round((50+best.r)*(1+(FX.combo-1)*.5));
     solo.score+=pts; dmgPop("+"+pts,FX.combo>=3);
-    burst(bp.x,bp.y,42,["#ff5a3c","#ffd166","#ff9f43","#ffffff"],380,.7,4.5,650);
-    burst(bp.x,bp.y,14,["rgba(90,100,110,.8)","rgba(60,68,76,.8)"],90,1.1,9,-60);
-    FX.rings.push({x:bp.x,y:bp.y,at:now,max:best.r*3.4});
-    FX.shake=13; FX.hitstopUntil=now+65; sExplode(); buzz([70,40,90]);
+    FX.fireballs.push({x:bp.x,y:bp.y,at:now,max:best.r*2.6});
+    burst(bp.x,bp.y,70,["#ff5a3c","#ffd166","#ff9f43","#ffffff"],460,.8,5,650);
+    burst(bp.x,bp.y,22,["rgba(90,100,110,.8)","rgba(60,68,76,.8)"],110,1.3,11,-60);
+    for(let i=0;i<12;i++){ const a=Math.random()*6.283,v=140+Math.random()*300;
+      FX.debris.push({x:bp.x,y:bp.y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-160,
+        rot:Math.random()*6.28,vr:(Math.random()-.5)*22,life:.9+Math.random()*.5,
+        s:8+Math.random()*16,c:best.elite?"#8a6a24":"#2a3138"}); }
+    FX.rings.push({x:bp.x,y:bp.y,at:now,max:best.r*4.6});
+    FX.rings.push({x:bp.x,y:bp.y,at:now+70,max:best.r*3.2});
+    FX.shake=17; FX.hitstopUntil=now+80; sExplode(); buzz([80,40,110]);
   }
   updateHud();
 }
