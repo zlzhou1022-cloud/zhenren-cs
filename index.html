@@ -267,7 +267,7 @@ function renderLobby(){
   else $("lobbyStatus").textContent="已加入，等房主开始…";
 }
 async function enterRoom(room,isHost){
-  audio();
+  audio(); requestGyro();
   if(!await startCam()){ setStatus("摄像头权限被拒绝：双人对战需要摄像头，请在浏览器设置里允许后重试。"); return; }
   const okPose=await loadPose(); if(!okPose) return;
   setStatus("正在连接对战服务器…");
@@ -292,6 +292,7 @@ $("leaveBtn").onclick=leaveAll;
 $("startBtn").onclick=()=>{ const endsAt=Date.now()+180000; send({t:"start",endsAt}); beginMatch(endsAt); };
 
 function beginMatch(endsAt){
+  captureRef(); AR.dragYaw=0; AR.dragPitch=0;
   G.playing=true;G.hp=100;G.ammo=12;G.dead=false;G.kills=0;G.oppKills=0;G.endsAt=endsAt;G.invulnUntil=Date.now()+1500;
   show(null); $("hud").classList.remove("hidden"); $("poseHint").classList.remove("hidden");
   updateHud(); banner("对战开始！",1500); startLoop();
@@ -376,7 +377,7 @@ function fire(){
   const now=Date.now(); if(now-G.lastShot<240) return; G.lastShot=now;
   if(G.reloading) return;
   if(G.ammo<=0){ sEmpty(); reload(); return; }
-  G.ammo--; sShoot(); buzz(30); updateHud();
+  G.ammo--; if(G.mode!=="solo")sShoot(); buzz(30); updateHud();
   if(G.mode==="solo"){ soloShoot(); }
   else{
     const hit=checkHit();
@@ -398,52 +399,284 @@ const aimOff=()=>{$("cam").style.transform="scale(1)";};
 $("aimBtn").addEventListener("pointerdown",aimOn);
 addEventListener("pointerup",aimOff);
 
+
+/* ---------- gyro-anchor-v1: world-anchored projection ----------
+   Targets live in world yaw/pitch (degrees) relative to a reference
+   orientation captured at game start. Camera yaw/pitch come from
+   deviceorientation; projection is pinhole with ~60deg horizontal FOV.
+   Fallback when gyro is denied/unavailable: drag to look around. */
+const AR={gyroOn:false,permAsked:false,rawYaw:0,rawPitch:0,haveRaw:false,
+  camYaw:0,camPitch:0,refYaw:null,refPitch:0,dragYaw:0,dragPitch:0};
+const wrap180=a=>((a+540)%360)-180;
+const pxPerDeg=()=>innerWidth/60;               // ~60deg horizontal FOV
+function onOrient(e){
+  if(e.alpha==null||e.beta==null) return;
+  // alpha: CCW around z; heading (right-positive yaw) = -alpha.
+  // beta: 90 = phone upright; camera pitch up-positive = beta-90.
+  AR.rawYaw=wrap180(-e.alpha);
+  AR.rawPitch=Math.max(-80,Math.min(80,e.beta-90));
+  AR.haveRaw=true; AR.gyroOn=true;
+}
+function requestGyro(){  // must be called from a user gesture (iOS)
+  if(AR.permAsked) return; AR.permAsked=true;
+  const listen=()=>addEventListener("deviceorientation",onOrient);
+  try{
+    if(typeof DeviceOrientationEvent!=="undefined"&&DeviceOrientationEvent.requestPermission){
+      DeviceOrientationEvent.requestPermission().then(r=>{ if(r==="granted") listen(); }).catch(()=>{});
+    }else listen();
+  }catch(e){}
+}
+function captureRef(){ AR.refYaw=null; }  // next frame with data sets reference
+function updateCamera(){  // called each frame; returns {yaw,pitch} rel. to ref
+  if(AR.gyroOn&&AR.haveRaw){
+    if(AR.refYaw===null){ AR.refYaw=AR.rawYaw; AR.refPitch=AR.rawPitch;
+      AR.camYaw=AR.rawYaw; AR.camPitch=AR.rawPitch; }
+    AR.camYaw+=wrap180(AR.rawYaw-AR.camYaw)*.28;      // smooth, wrap-safe
+    AR.camPitch+=(AR.rawPitch-AR.camPitch)*.28;
+    return {yaw:wrap180(AR.camYaw-AR.refYaw),pitch:AR.camPitch-AR.refPitch};
+  }
+  return {yaw:AR.dragYaw,pitch:AR.dragPitch};          // drag-look fallback
+}
+let CAM={yaw:0,pitch:0};
+function project(wy,wp){  // world deg -> screen px + on-screen flag
+  const ppd=pxPerDeg();
+  const x=innerWidth/2+wrap180(wy-CAM.yaw)*ppd;
+  const y=innerHeight/2-(wp-CAM.pitch)*ppd;
+  return {x,y,on:x>-40&&x<innerWidth+40&&y>-40&&y<innerHeight+40};
+}
+function drawEdgeArrow(ctx,x,y){
+  const m=34, cx=Math.max(m,Math.min(innerWidth-m,x)), cy=Math.max(m+40,Math.min(innerHeight-m-90,y));
+  const ang=Math.atan2(y-cy,x-cx);
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(ang);
+  ctx.fillStyle="rgba(255,209,102,.95)";
+  ctx.beginPath(); ctx.moveTo(16,0); ctx.lineTo(-8,-11); ctx.lineTo(-3,0); ctx.lineTo(-8,11);
+  ctx.closePath(); ctx.fill(); ctx.restore();
+  ctx.fillStyle="rgba(255,209,102,.95)"; ctx.font="bold 13px sans-serif";
+  ctx.textAlign="center"; ctx.fillText("无人机",cx,cy+26);
+}
+
+
+/* ---------- drone sprite + hit-feel FX (juice-v1) ---------- */
+function makeDroneSprite(flash,elite){
+  const c=document.createElement("canvas"); c.width=c.height=256;
+  const x=c.getContext("2d"); x.translate(128,128);
+  const body=flash?"#ffffff":null;
+  // arms + motor pods
+  [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sy],i)=>{
+    x.strokeStyle=body||(elite?"#8a6a24":"#232a31"); x.lineWidth=15; x.lineCap="round";
+    x.beginPath(); x.moveTo(sx*18,sy*12); x.lineTo(sx*82,sy*54); x.stroke();
+    x.strokeStyle=body||"rgba(255,255,255,.18)"; x.lineWidth=4;
+    x.beginPath(); x.moveTo(sx*18,sy*8); x.lineTo(sx*82,sy*50); x.stroke();
+    // rotor blur disc
+    x.save(); x.translate(sx*88,sy*58);
+    const rg=x.createRadialGradient(0,0,4,0,0,46);
+    rg.addColorStop(0,flash?"rgba(255,255,255,.9)":"rgba(200,220,235,.10)");
+    rg.addColorStop(.75,flash?"rgba(255,255,255,.55)":"rgba(200,220,235,.28)");
+    rg.addColorStop(1,"rgba(200,220,235,0)");
+    x.fillStyle=rg; x.beginPath(); x.ellipse(0,0,46,15,0,0,7); x.fill();
+    x.strokeStyle=body||"rgba(230,240,248,.5)"; x.lineWidth=2.5;
+    x.beginPath(); x.ellipse(0,0,44,14,0,0,7); x.stroke();
+    // motor pod
+    const mg=x.createLinearGradient(0,-12,0,12);
+    mg.addColorStop(0,body||(elite?"#d9a83e":"#3d454e")); mg.addColorStop(1,body||(elite?"#6e5216":"#10151a"));
+    x.fillStyle=mg; x.beginPath(); x.ellipse(0,2,13,10,0,0,7); x.fill();
+    // nav light: left red, right green
+    if(!flash){ x.fillStyle=sx<0?"#ff3b30":"#2eff7a";
+      x.shadowColor=x.fillStyle; x.shadowBlur=10;
+      x.beginPath(); x.arc(0,9,3.4,0,7); x.fill(); x.shadowBlur=0; }
+    if(!flash){ x.strokeStyle=elite?"#ffd166":"#ff7a1a"; x.lineWidth=3;
+      x.beginPath(); x.ellipse(0,-3,12,7,0,0,7); x.stroke(); }
+    x.restore();
+    if(!flash){ x.save(); x.translate(sx*56,sy*36); x.rotate(Math.atan2(sy*42,sx*64));
+      x.fillStyle=elite?"rgba(255,209,102,.9)":"rgba(255,122,26,.9)";
+      for(let i=-1;i<2;i++) x.fillRect(i*9-2,-6,4,12); x.restore(); }
+  });
+  // drop shadow glow under body
+  if(!flash){ const sg=x.createRadialGradient(0,34,4,0,34,62);
+    sg.addColorStop(0,"rgba(0,0,0,.38)"); sg.addColorStop(1,"rgba(0,0,0,0)");
+    x.fillStyle=sg; x.beginPath(); x.ellipse(0,34,62,20,0,0,7); x.fill(); }
+  // main body: rounded hex shell with gradient
+  const bg=x.createLinearGradient(0,-46,0,48);
+  bg.addColorStop(0,body||(elite?"#e8bc55":"#4a535c")); bg.addColorStop(.45,body||(elite?"#b8892e":"#272e35")); bg.addColorStop(1,body||(elite?"#7a5c1a":"#0e1216"));
+  x.fillStyle=bg; x.beginPath();
+  x.moveTo(-34,-30); x.lineTo(34,-30); x.lineTo(52,-4); x.lineTo(40,34);
+  x.lineTo(-40,34); x.lineTo(-52,-4); x.closePath(); x.fill();
+  x.strokeStyle=body||"rgba(255,255,255,.35)"; x.lineWidth=2; x.stroke();
+  // top plate + highlight
+  if(!flash){ const tg=x.createLinearGradient(0,-44,0,-6);
+    tg.addColorStop(0,"rgba(255,255,255,.5)"); tg.addColorStop(1,"rgba(255,255,255,.04)");
+    x.fillStyle=tg; x.beginPath();
+    x.moveTo(-26,-38); x.lineTo(26,-38); x.lineTo(36,-16); x.lineTo(-36,-16);
+    x.closePath(); x.fill();
+    x.fillStyle=elite?"rgba(255,220,130,.95)":"rgba(255,122,26,.95)"; x.fillRect(-26,-13,52,5);  // orange accent stripe
+    x.fillStyle="rgba(255,255,255,.85)"; x.font="800 15px sans-serif"; x.textAlign="center"; x.fillText("03",30,22);
+  }
+  // glowing red eye / core
+  const eg=x.createRadialGradient(0,8,1,0,8,26);
+  eg.addColorStop(0,flash?"#fff":"#ffe9e4"); eg.addColorStop(.35,flash?"#fff":"#ff5a3c");
+  eg.addColorStop(1,"rgba(255,40,20,0)");
+  x.fillStyle=eg; x.beginPath(); x.arc(0,8,26,0,7); x.fill();
+  x.strokeStyle=body||"#0a0d10"; x.lineWidth=5; x.beginPath(); x.arc(0,8,15,0,7); x.stroke();
+  x.fillStyle=flash?"#fff":"#ff2d1a"; x.beginPath(); x.arc(0,8,13,0,7); x.fill();
+  x.fillStyle="rgba(255,255,255,.95)"; x.beginPath(); x.arc(-3.5,4.5,3.2,0,7); x.fill();
+  // gimbal camera under chin + antennae
+  x.fillStyle=body||"#10171e"; x.beginPath(); x.arc(0,38,9,0,7); x.fill();
+  if(!flash){ x.fillStyle="#7fd4ff"; x.beginPath(); x.arc(0,38,3.6,0,7); x.fill(); }
+  x.strokeStyle=body||"#22303c"; x.lineWidth=3.4; x.lineCap="round";
+  [[-1],[1]].forEach(([sx])=>{ x.beginPath(); x.moveTo(sx*20,-36);
+    x.quadraticCurveTo(sx*30,-56,sx*40,-60); x.stroke();
+    if(!flash){ x.fillStyle="#ffd166"; x.beginPath(); x.arc(sx*40,-60,3,0,7); x.fill(); } });
+  return c;
+}
+const droneSprite=makeDroneSprite(false), droneFlash=makeDroneSprite(true), droneElite=makeDroneSprite(false,true);
+const FX={parts:[],tracers:[],rings:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0};
+function burst(x,y,n,colors,spd,life,size,grav=0){
+  for(let i=0;i<n;i++){ const a=Math.random()*6.283,v=spd*(.3+Math.random());
+    FX.parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-40,life:life*(.5+Math.random()),
+      max:life,c:colors[i%colors.length],s:size*(.5+Math.random()),g:grav}); }
+  if(FX.parts.length>420) FX.parts.splice(0,FX.parts.length-420);
+}
+function noiseBurst(dur,freq,vol,type="lowpass"){
+  try{ const ac=audio(),n=ac.sampleRate*dur,buf=ac.createBuffer(1,n,ac.sampleRate),
+    d=buf.getChannelData(0);
+    for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
+    const src=ac.createBufferSource(); src.buffer=buf;
+    const f=ac.createBiquadFilter(); f.type=type; f.frequency.value=freq;
+    const g=ac.createGain(); g.gain.setValueAtTime(vol,ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+dur);
+    src.connect(f).connect(g).connect(ac.destination); src.start(); }catch(e){}
+}
+const sGun=()=>{ noiseBurst(.13,3200,.5); tone(150,45,.11,"triangle",.4); };
+const sPing=()=>{ tone(2300,1700,.07,"square",.12); noiseBurst(.05,6000,.15,"highpass"); };
+const sExplode=()=>{ noiseBurst(.55,420,.8); tone(110,28,.5,"sine",.6); };
+function drawFX(ctx,dt){
+  const now=Date.now();
+  // tracers
+  FX.tracers=FX.tracers.filter(t=>now-t.at<90);
+  for(const t of FX.tracers){ const k=1-(now-t.at)/90;
+    ctx.strokeStyle=`rgba(255,220,130,${.85*k})`; ctx.lineWidth=2.6;
+    ctx.beginPath(); ctx.moveTo(t.x0,t.y0); ctx.lineTo(t.x1,t.y1); ctx.stroke();
+    ctx.strokeStyle=`rgba(255,255,255,${.9*k})`; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(t.x0,t.y0); ctx.lineTo(t.x1,t.y1); ctx.stroke(); }
+  // muzzle flash
+  if(now-FX.muzzle<70){ const mx=innerWidth/2,my=innerHeight-70;
+    const mg=ctx.createRadialGradient(mx,my,2,mx,my,54);
+    mg.addColorStop(0,"rgba(255,255,230,.95)"); mg.addColorStop(.4,"rgba(255,180,60,.7)");
+    mg.addColorStop(1,"rgba(255,120,30,0)");
+    ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,54,0,7); ctx.fill(); }
+  // shockwave rings
+  FX.rings=FX.rings.filter(r=>now-r.at<380);
+  for(const r of FX.rings){ const k=(now-r.at)/380;
+    ctx.strokeStyle=`rgba(255,200,120,${.8*(1-k)})`; ctx.lineWidth=5*(1-k)+1;
+    ctx.beginPath(); ctx.arc(r.x,r.y,14+k*r.max,0,7); ctx.stroke(); }
+  // particles
+  FX.parts=FX.parts.filter(p=>(p.life-=dt)>0);
+  for(const p of FX.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=p.g*dt;
+    ctx.globalAlpha=Math.max(0,p.life/p.max); ctx.fillStyle=p.c;
+    ctx.beginPath(); ctx.arc(p.x,p.y,p.s,0,7); ctx.fill(); }
+  ctx.globalAlpha=1;
+  // combo
+  if(FX.combo>=2&&now<FX.comboUntil){
+    ctx.font="800 30px sans-serif"; ctx.textAlign="center";
+    ctx.fillStyle="#ffd166"; ctx.shadowColor="#000"; ctx.shadowBlur=8;
+    ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2,110); ctx.shadowBlur=0; }
+}
+
 /* ---------- solo drones ---------- */
 const solo={score:0,wave:0,drones:[],toSpawn:0,spawnAt:0};
 function startSolo(){
-  audio(); G.mode="solo";
+  audio(); requestGyro(); captureRef(); AR.dragYaw=0; AR.dragPitch=0; G.mode="solo";
   startCam().then(ok=>{ if(!ok) setStatus("摄像头没开也能玩：无人机出现在画面上，点它或准星对准开火。"); });
   G.playing=true;G.hp=100;G.ammo=12;G.dead=false;solo.score=0;solo.wave=0;solo.drones=[];
   show(null);$("hud").classList.remove("hidden");$("poseHint").classList.add("hidden");
   nextWave(); updateHud(); startLoop();
+  setTimeout(()=>{ if(G.playing&&G.mode==="solo"&&!AR.gyroOn) banner("未开启方向感应：拖动屏幕瞄准",2200); },1600);
 }
 $("soloBtn").onclick=startSolo;
 function nextWave(){ solo.wave++; solo.toSpawn=3+solo.wave; solo.spawnAt=Date.now()+600;
   banner(`第 ${solo.wave} 波`,1400); updateHud(); }
 function spawnDrone(){
-  solo.drones.push({x:.15+Math.random()*.7,y:.2+Math.random()*.45,r:16,hp:solo.wave>=3?2:1,
-    vx:(Math.random()-.5)*.00012,vy:(Math.random()-.5)*.00006,grow:.016+Math.random()*.012+ solo.wave*.0015,hitFlash:0});
+  solo.drones.push({wy:CAM.yaw+(Math.random()-.5)*56,wp:CAM.pitch+(Math.random()-.5)*36,
+    r:16,hp:solo.wave>=3?2:1,elite:solo.wave>=3,
+    vx:(Math.random()-.5)*.05,vy:(Math.random()-.5)*.025,
+    grow:.016+Math.random()*.012+solo.wave*.0015,hitFlash:0});
 }
 function drawDrones(ctx){
   const now=Date.now();
+  const shx=(Math.random()-.5)*FX.shake, shy=(Math.random()-.5)*FX.shake;
+  FX.shake*=.82; if(FX.shake<.2)FX.shake=0;
+  ctx.save(); ctx.translate(shx,shy);
   for(const d of solo.drones){
-    const x=d.x*innerWidth,y=d.y*innerHeight,r=d.r;
-    ctx.save(); ctx.translate(x,y);
-    ctx.strokeStyle=d.hitFlash>now?"#fff":"rgba(255,255,255,.85)"; ctx.lineWidth=2;
-    [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sy])=>{
-      ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(sx*r*.9,sy*r*.55);ctx.stroke();
-      ctx.beginPath();ctx.ellipse(sx*r*.95,sy*r*.6,r*.42,r*.13,now/40%6.28,0,7);ctx.stroke();});
-    ctx.fillStyle="#22303c"; ctx.beginPath(); ctx.arc(0,0,r*.55,0,7); ctx.fill();
-    ctx.fillStyle="#ff3b30"; ctx.beginPath(); ctx.arc(0,0,r*.2,0,7); ctx.fill();
+    const p=project(d.wy,d.wp);
+    if(!p.on){ drawEdgeArrow(ctx,p.x,p.y); continue; }
+    const bobY=Math.sin(now/280+d.wy)*d.r*.06;
+    const size=d.r*3.1, tilt=Math.max(-.35,Math.min(.35,(d.kvx||0)*.02))+Math.sin(now/420+d.wp)*.05;
+    ctx.save(); ctx.translate(p.x,p.y+bobY); ctx.rotate(tilt);
+    ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-size/2,-size/2,size,size);
+    // spinning rotor arcs
+    ctx.strokeStyle="rgba(235,245,252,.55)"; ctx.lineWidth=Math.max(1.4,d.r*.045);
+    [[-1,-1],[1,-1],[-1,1],[1,1]].forEach(([sx,sy],i)=>{
+      const a=now/22+i*1.7;
+      ctx.beginPath(); ctx.ellipse(sx*size*.344,sy*size*.227,size*.165,size*.05,0,a,a+2.1); ctx.stroke(); });
     ctx.restore();
+    if(d.hp>1){ ctx.fillStyle="rgba(0,0,0,.45)"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44,6);
+      ctx.fillStyle="#ff5a3c"; ctx.fillRect(p.x-22,p.y-d.r*1.55,44*d.hp/2,6); }
   }
+  drawFX(ctx,1/60);
+  ctx.restore();
 }
 function soloShoot(tx,ty){
-  const cx=tx??innerWidth/2, cy=ty??innerHeight/2;
-  let best=null,bd=1e9;
-  for(const d of solo.drones){ const dist=Math.hypot(cx-d.x*innerWidth,cy-d.y*innerHeight);
-    if(dist<d.r*1.25&&dist<bd){bd=dist;best=d;} }
+  const cx=tx??innerWidth/2, cy=ty??innerHeight/2, now=Date.now();
+  FX.muzzle=now; sGun(); FX.shake=Math.max(FX.shake,3);
+  let best=null,bd=1e9,bp=null;
+  for(const d of solo.drones){ const p=project(d.wy,d.wp);
+    const dist=p.on?Math.hypot(cx-p.x,cy-p.y):1e9;
+    if(dist<d.r*1.3&&dist<bd){bd=dist;best=d;bp=p;} }
+  FX.tracers.push({x0:innerWidth/2,y0:innerHeight-70,
+    x1:best?bp.x:cx,y1:best?bp.y:cy,at:now});
   if(!best) return;
-  best.hp--; best.hitFlash=Date.now()+120; sHit(false);
+  best.hp--; best.hitFlash=now+130;
+  best.kvx=(best.kvx||0)+(bp.x<innerWidth/2?-7:7);      // knockback wobble
+  best.wy+=wrap180(best.wy-CAM.yaw)>0?1.6:-1.6; best.wp+=1.1;
+  burst(bp.x,bp.y,16,["#ffd166","#ff9f43","#ffffff"],230,.4,3,500);
+  sPing(); buzz(45); FX.shake=Math.max(FX.shake,6);
   $("hitmark").style.opacity=1; setTimeout(()=>$("hitmark").style.opacity=0,160);
-  if(best.hp<=0){ solo.drones.splice(solo.drones.indexOf(best),1);
-    const pts=Math.round(50+best.r); solo.score+=pts; dmgPop("+"+pts,false); sBoom(); buzz(60); }
+  if(best.hp<=0){
+    solo.drones.splice(solo.drones.indexOf(best),1);
+    FX.combo=(now<FX.comboUntil)?FX.combo+1:1; FX.comboUntil=now+2600;
+    const pts=Math.round((50+best.r)*(1+(FX.combo-1)*.5));
+    solo.score+=pts; dmgPop("+"+pts,FX.combo>=3);
+    burst(bp.x,bp.y,42,["#ff5a3c","#ffd166","#ff9f43","#ffffff"],380,.7,4.5,650);
+    burst(bp.x,bp.y,14,["rgba(90,100,110,.8)","rgba(60,68,76,.8)"],90,1.1,9,-60);
+    FX.rings.push({x:bp.x,y:bp.y,at:now,max:best.r*3.4});
+    FX.shake=13; FX.hitstopUntil=now+65; sExplode(); buzz([70,40,90]);
+  }
   updateHud();
 }
 $("overlay").style.pointerEvents="none";
+let ptrStart=null;
 document.addEventListener("pointerdown",e=>{
-  if(G.mode==="solo"&&G.playing&&!e.target.closest("button")){ 
-    if(G.ammo>0&&!G.reloading){ G.ammo--; sShoot(); soloShoot(e.clientX,e.clientY); updateHud();
+  if(G.mode==="solo"&&G.playing&&!e.target.closest("button"))
+    ptrStart={x:e.clientX,y:e.clientY,lx:e.clientX,ly:e.clientY,t:Date.now(),moved:false};
+});
+document.addEventListener("pointermove",e=>{
+  if(!ptrStart) return;
+  const dx=e.clientX-ptrStart.x, dy=e.clientY-ptrStart.y;
+  if(Math.hypot(dx,dy)>12) ptrStart.moved=true;
+  const stepX=e.clientX-ptrStart.lx, stepY=e.clientY-ptrStart.ly;
+  if(ptrStart.moved&&!AR.gyroOn){  // drag-look fallback (grab the world)
+    const ppd=pxPerDeg();
+    AR.dragYaw=wrap180(AR.dragYaw-stepX/ppd);
+    AR.dragPitch=Math.max(-60,Math.min(60,AR.dragPitch+stepY/ppd));
+  }
+  ptrStart.lx=e.clientX; ptrStart.ly=e.clientY;
+});
+document.addEventListener("pointerup",e=>{
+  if(!ptrStart) return;
+  const tap=!ptrStart.moved&&Date.now()-ptrStart.t<400;
+  ptrStart=null;
+  if(tap&&G.mode==="solo"&&G.playing&&!e.target.closest("button")){
+    if(G.ammo>0&&!G.reloading){ G.ammo--; soloShoot(e.clientX,e.clientY); updateHud();
       if(G.ammo===0) setTimeout(reload,350); } }
 });
 
@@ -453,6 +686,7 @@ function startLoop(){
   const tick=()=>{
     if(!G.playing) return;
     if(G.mode==="duo"){
+      CAM=updateCamera();
       const lm=detectPose(); drawOverlay(lm);
       const locked=lm&&checkHitCache(lm);
       $("cross").classList.toggle("lock",!!locked);
@@ -461,17 +695,24 @@ function startLoop(){
       $("timerPill").textContent=`${Math.floor(left/60000)}:${String(Math.floor(left/1000)%60).padStart(2,"0")}`;
       if(left<=0){ endMatch(); return; }
     }else{
+      CAM=updateCamera();
       const now=Date.now();
       if(solo.toSpawn>0&&now>=solo.spawnAt){ spawnDrone(); solo.toSpawn--; solo.spawnAt=now+900; }
+      const frozen=now<FX.hitstopUntil;
       for(let i=solo.drones.length-1;i>=0;i--){ const d=solo.drones[i];
-        d.x+=d.vx*16; d.y+=d.vy*16; d.r+=d.grow;
-        if(d.x<.06||d.x>.94)d.vx*=-1; if(d.y<.12||d.y>.7)d.vy*=-1;
+        if(frozen) break;
+        d.kvx=(d.kvx||0)*.86;
+        d.wy+=d.vx; d.wp+=d.vy; d.r+=d.grow;
+        if(Math.abs(wrap180(d.wy-CAM.yaw))>55)d.vx*=-1;
+        if(d.wp>40||d.wp<-40)d.vy*=-1;
         if(d.r>105){ solo.drones.splice(i,1); G.hp-=20; sHurt(); buzz(150);
           $("flash").style.opacity=1; setTimeout(()=>$("flash").style.opacity=0,200);
           banner("无人机撞上来了 -20",1000); updateHud();
           if(G.hp<=0){ endMatch(); return; } }
       }
       drawOverlay(null);
+      $("cross").classList.toggle("lock",solo.drones.some(d=>{const p=project(d.wy,d.wp);
+        return p.on&&Math.hypot(p.x-innerWidth/2,p.y-innerHeight/2)<d.r*1.25;}));
       $("timerPill").textContent="无人机 "+(solo.drones.length+solo.toSpawn);
       if(solo.toSpawn===0&&solo.drones.length===0) nextWave();
     }
