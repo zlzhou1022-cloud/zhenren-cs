@@ -73,9 +73,45 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 #calPanel .row{margin-top:10px}
 #calPanel .btn{padding:11px;margin-top:0;font-size:15px}
 #poseHint{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom) + 132px);transform:translateX(-50%);background:rgba(0,0,0,.5);padding:5px 14px;border-radius:999px;font-size:13px;white-space:nowrap}
+/* landscape-v1: game is designed for landscape; portrait gets a rotate prompt */
+#rotatePrompt{position:fixed;inset:0;z-index:100;display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;background:rgba(8,12,16,.96);text-align:center;padding:24px;transform:translateZ(0)}
+#rotatePrompt .phone{width:54px;height:96px;border:4px solid #e8f0f2;border-radius:12px;position:relative;animation:rotatePhone 1.8s ease-in-out infinite}
+#rotatePrompt .phone:before{content:"";position:absolute;left:50%;bottom:7px;transform:translateX(-50%);width:16px;height:4px;border-radius:2px;background:#e8f0f2}
+#rotatePrompt .phone:after{content:"🔫";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:26px}
+@keyframes rotatePhone{0%,25%{transform:rotate(0)}55%,85%{transform:rotate(-90deg)}100%{transform:rotate(-90deg)}}
+#rotatePrompt h2{margin:0;font-size:26px;letter-spacing:2px}
+#rotatePrompt p{margin:0;color:#9fb4bd;font-size:15px;line-height:1.6}
+@media (orientation:portrait){#rotatePrompt{display:flex}}
+@media (orientation:landscape){
+  .screen{padding:10px 18px;overflow-y:auto;justify-content:flex-start}
+  .screen>*{flex-shrink:0}
+  h1{font-size:26px;margin:2px 0 2px}
+  .sub{margin-bottom:10px;font-size:13px}
+  .card{width:min(94vw,560px);padding:12px 16px}
+  label{margin:7px 0 4px}
+  input{padding:9px}
+  input.code{font-size:20px}
+  .btn{padding:11px;margin-top:10px;font-size:16px}
+  .colors button{width:32px;height:32px}
+  .bigcode{font-size:40px;margin:2px 0}
+  .players{line-height:1.7;margin:6px 0}
+  #topbar{top:calc(env(safe-area-inset-top) + 8px);left:calc(env(safe-area-inset-left) + 12px);right:calc(env(safe-area-inset-right) + 12px)}
+  #hpwrap{left:calc(env(safe-area-inset-left) + 14px);bottom:calc(env(safe-area-inset-bottom) + 14px)}
+  #aimBtn{left:calc(env(safe-area-inset-left) + 14px);bottom:calc(env(safe-area-inset-bottom) + 64px)}
+  #debugBtn{left:calc(env(safe-area-inset-left) + 14px)}
+  #fire{right:calc(env(safe-area-inset-right) + 18px);bottom:calc(env(safe-area-inset-bottom) + 14px);width:84px;height:84px}
+  #ammo{right:calc(env(safe-area-inset-right) + 114px);bottom:calc(env(safe-area-inset-bottom) + 40px)}
+  #reloadBtn{right:calc(env(safe-area-inset-right) + 24px);bottom:calc(env(safe-area-inset-bottom) + 110px)}
+  #quitBtn{right:calc(env(safe-area-inset-right) + 12px)}
+  #calBtn{right:calc(env(safe-area-inset-right) + 12px)}
+  #calPanel{bottom:calc(env(safe-area-inset-bottom) + 12px);width:min(92vw,430px);max-height:92vh;overflow-y:auto}
+  #banner{top:18%}
+  #poseHint{bottom:calc(env(safe-area-inset-bottom) + 108px)}
+}
 </style>
 </head>
 <body>
+<div id="rotatePrompt"><div class="phone"></div><h2>请横屏游玩</h2><p>把手机横过来，游戏会自动继续<br>横屏视野更宽，瞄准更顺手</p></div>
 <div id="camWrap"><video id="cam" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5" disablepictureinpicture disableremoteplayback></video></div>
 <canvas id="overlay"></canvas>
 <div id="flash"></div>
@@ -109,7 +145,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 
 <div id="home" class="screen">
   <h1>🔫 真人CS</h1>
-  <div class="sub">两台手机，在家就能对战<br>摄像头识别对方身体，准星对准开火</div>
+  <div class="sub">两台手机，在家就能对战 · 请横屏游玩<br>摄像头识别对方身体，准星对准开火</div>
   <div class="card">
     <label>你的名字</label>
     <input id="nameInput" maxlength="8" placeholder="比如：小周">
@@ -158,6 +194,38 @@ COLORS.forEach(c=>{const b=document.createElement("button");b.style.background=c
 const myId = Math.random().toString(36).slice(2,10);
 const myName = () => ($("nameInput").value.trim() || "玩家"+myId.slice(0,3));
 const setStatus = t => $("status").textContent = t;
+
+/* ---------- landscape-v1: orientation gate ----------
+   Game is landscape-only. Portrait shows #rotatePrompt (CSS media query)
+   and the main loop pauses (deadlines shifted, see tick). On Android
+   Chrome we can also fullscreen + lock landscape; iOS Safari supports
+   neither for web pages, so the prompt is the mechanism there. */
+const portraitMQ=matchMedia("(orientation: portrait)");
+let isPortrait=portraitMQ.matches||innerHeight>innerWidth;
+function syncOrientation(){
+  const p=portraitMQ.matches||innerHeight>innerWidth;
+  if(p!==isPortrait){
+    isPortrait=p;
+    // screen angle changed: drop gyro smoothing state so the view
+    // doesn't swing through the rotation; reference frame stays valid
+    // because qFromOrientation includes the screen angle.
+    try{ AR.dispQ=null; AR.prevRawQ=null; AR.omega=[0,0,0]; }catch(e){}
+  }
+}
+portraitMQ.addEventListener?portraitMQ.addEventListener("change",syncOrientation)
+                           :portraitMQ.addListener(syncOrientation);
+addEventListener("resize",syncOrientation);
+addEventListener("orientationchange",()=>setTimeout(syncOrientation,60));
+async function tryLandscapeLock(){  // user-gesture only; best effort
+  try{
+    const el=document.documentElement;
+    if(!document.fullscreenElement&&el.requestFullscreen)
+      await el.requestFullscreen({navigationUI:"hide"}).catch(()=>{});
+    if(screen.orientation&&screen.orientation.lock)
+      await screen.orientation.lock("landscape").catch(()=>{});
+  }catch(e){}
+  syncOrientation();
+}
 
 /* ---------- audio ---------- */
 let AC=null;
@@ -291,7 +359,7 @@ function renderLobby(){
   else $("lobbyStatus").textContent="已加入，等房主开始…";
 }
 async function enterRoom(room,isHost){
-  audio(); requestGyro();
+  audio(); requestGyro(); tryLandscapeLock();
   if(!await startCam()){ setStatus("摄像头权限被拒绝：双人对战需要摄像头，请在浏览器设置里允许后重试。"); return; }
   const okPose=await loadPose(); if(!okPose) return;
   setStatus("正在连接对战服务器…");
@@ -313,7 +381,7 @@ $("createBtn").onclick=()=>{ const code=Array.from({length:4},()=>"ABCDEFGHJKMNP
 $("joinBtn").onclick=()=>{ const code=$("codeInput").value.trim().toUpperCase();
   if(code.length!==4){setStatus("请输入 4 位房间码");return;} enterRoom(code,false); };
 $("leaveBtn").onclick=leaveAll;
-$("startBtn").onclick=()=>{ const endsAt=Date.now()+180000; send({t:"start",endsAt}); beginMatch(endsAt); };
+$("startBtn").onclick=()=>{ tryLandscapeLock(); const endsAt=Date.now()+180000; send({t:"start",endsAt}); beginMatch(endsAt); };
 
 function beginMatch(endsAt){
   captureRef(); AR.dragYaw=0; AR.dragPitch=0;
@@ -397,7 +465,7 @@ function checkHit(){
 function dmgPop(txt,crit){ const d=document.createElement("div"); d.className="dmgnum"+(crit?" crit":"");
   d.textContent=txt; $("hud").appendChild(d); setTimeout(()=>d.remove(),850); }
 function fire(){
-  if(!G.playing||G.dead) return;
+  if(!G.playing||G.dead||isPortrait) return;
   const now=Date.now(); if(now-G.lastShot<240) return; G.lastShot=now;
   if(G.reloading) return;
   if(G.ammo<=0){ sEmpty(); reload(); return; }
@@ -763,7 +831,7 @@ function drawFX(ctx,dt){
 /* ---------- solo drones ---------- */
 const solo={score:0,wave:0,drones:[],toSpawn:0,spawnAt:0};
 function startSolo(){
-  audio(); requestGyro(); captureRef(); AR.dragYaw=0; AR.dragPitch=0; G.mode="solo";
+  audio(); requestGyro(); tryLandscapeLock(); captureRef(); AR.dragYaw=0; AR.dragPitch=0; G.mode="solo";
   startCam().then(ok=>{ if(!ok) setStatus("摄像头没开也能玩：无人机出现在画面上，点它或准星对准开火。"); });
   G.playing=true;G.hp=100;G.ammo=12;G.dead=false;solo.score=0;solo.wave=0;solo.drones=[];
   show(null);$("hud").classList.remove("hidden");$("poseHint").classList.add("hidden");
@@ -840,7 +908,7 @@ function soloShoot(tx,ty){
 $("overlay").style.pointerEvents="none";
 let ptrStart=null;
 document.addEventListener("pointerdown",e=>{
-  if(G.mode==="solo"&&G.playing&&!e.target.closest("button,#calPanel"))
+  if(G.mode==="solo"&&G.playing&&!isPortrait&&!e.target.closest("button,#calPanel"))
     ptrStart={x:e.clientX,y:e.clientY,lx:e.clientX,ly:e.clientY,t:Date.now(),moved:false};
 });
 document.addEventListener("pointermove",e=>{
@@ -865,10 +933,21 @@ document.addEventListener("pointerup",e=>{
 });
 
 /* ---------- main loop ---------- */
+let pauseLastT=0;
 function startLoop(){
   cancelAnimationFrame(rafId);
+  pauseLastT=0;
   const tick=()=>{
     if(!G.playing) return;
+    if(isPortrait){  // landscape-v1: pause while portrait; shift deadlines
+      const now=Date.now();
+      if(pauseLastT){ const d=now-pauseLastT;
+        G.endsAt+=d; G.invulnUntil+=d; solo.spawnAt+=d;
+        FX.comboUntil+=d; FX.hitstopUntil+=d; }
+      pauseLastT=now;
+      rafId=requestAnimationFrame(tick); return;
+    }
+    pauseLastT=0;
     if(G.mode==="duo"){
       CAM=updateCamera();
       const lm=detectPose(); drawOverlay(lm);
