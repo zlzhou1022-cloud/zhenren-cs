@@ -6,10 +6,15 @@
 <title>真人CS · 两台手机在家对战</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b0f14;color:#e8f0f2;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-#cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;transform-origin:center;background:linear-gradient(160deg,#16222e,#0b0f14)}
-#overlay{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
-.screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:rgba(8,12,16,.88);z-index:20;text-align:center}
+html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b0f14;color:#e8f0f2;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;touch-action:none;overscroll-behavior:none}
+/* iOS Safari: playing <video> gets a native compositing layer that can paint
+   above DOM unless every layer has an explicit z-index + its own stacking
+   context. Video lowest, canvas above it, HUD above canvas, screens top. */
+#camWrap{position:fixed;inset:0;z-index:0;overflow:hidden;isolation:isolate;pointer-events:none;background:linear-gradient(160deg,#16222e,#0b0f14)}
+#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform-origin:center;z-index:0;pointer-events:none}
+#cam::-webkit-media-controls,#cam::-webkit-media-controls-enclosure,#cam::-webkit-media-controls-panel,#cam::-webkit-media-controls-play-button,#cam::-webkit-media-controls-start-playback-button{display:none!important;-webkit-appearance:none}
+#overlay{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:5;transform:translateZ(0)}
+.screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:rgba(8,12,16,.88);z-index:40;text-align:center;transform:translateZ(0)}
 .hidden{display:none!important}
 h1{font-size:34px;margin:0 0 6px;letter-spacing:2px}
 .sub{color:#9fb4bd;margin-bottom:22px;font-size:14px;line-height:1.6}
@@ -29,7 +34,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 .dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;vertical-align:middle}
 .bigcode{font-size:52px;font-weight:800;letter-spacing:12px;margin:8px 0;color:#ffd166}
 /* HUD */
-#hud{position:fixed;inset:0;z-index:10;pointer-events:none}
+#hud{position:fixed;inset:0;z-index:30;pointer-events:none;transform:translateZ(0)}
 #cross{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:54px;height:54px}
 #cross:before,#cross:after{content:"";position:absolute;background:rgba(255,255,255,.9);box-shadow:0 0 4px #000}
 #cross:before{left:50%;top:0;width:2px;height:100%;transform:translateX(-50%);clip-path:polygon(0 0,100% 0,100% 34%,0 34%,0 66%,100% 66%,100% 100%,0 100%)}
@@ -54,7 +59,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 #aimBtn{left:14px;bottom:calc(env(safe-area-inset-bottom) + 86px)}
 #debugBtn{left:14px;top:calc(env(safe-area-inset-top) + 56px);padding:6px 12px;font-size:12px}
 #quitBtn{right:12px;top:calc(env(safe-area-inset-top) + 56px);padding:6px 12px;font-size:12px}
-#flash{position:fixed;inset:0;background:radial-gradient(transparent 40%,rgba(255,0,0,.55));opacity:0;pointer-events:none;z-index:15;transition:opacity .1s}
+#flash{position:fixed;inset:0;background:radial-gradient(transparent 40%,rgba(255,0,0,.55));opacity:0;pointer-events:none;z-index:20;transition:opacity .1s;transform:translateZ(0)}
 #banner{position:absolute;left:50%;top:26%;transform:translateX(-50%);font-size:30px;font-weight:800;text-shadow:0 2px 10px #000;white-space:nowrap}
 .dmgnum{position:absolute;left:50%;top:42%;transform:translateX(-50%);font-size:26px;font-weight:800;color:#ffd166;text-shadow:0 2px 6px #000;animation:rise .8s forwards;pointer-events:none}
 .dmgnum.crit{color:#ff3b30;font-size:34px}
@@ -63,7 +68,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 </style>
 </head>
 <body>
-<video id="cam" autoplay playsinline muted></video>
+<div id="camWrap"><video id="cam" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5" disablepictureinpicture disableremoteplayback></video></div>
 <canvas id="overlay"></canvas>
 <div id="flash"></div>
 
@@ -150,13 +155,36 @@ const buzz=ms=>{try{navigator.vibrate&&navigator.vibrate(ms);}catch(e){}};
 
 /* ---------- camera ---------- */
 let camReady=false;
+function prepVideo(){
+  const v=$("cam");
+  v.muted=true; v.defaultMuted=true; v.autoplay=true; v.controls=false;
+  v.playsInline=true;
+  v.setAttribute("playsinline",""); v.setAttribute("webkit-playsinline","");
+  v.setAttribute("x5-playsinline",""); v.setAttribute("disablepictureinpicture","");
+  try{v.disablePictureInPicture=true;}catch(e){}
+  try{v.disableRemotePlayback=true;}catch(e){}
+  return v;
+}
+async function playCam(){
+  const v=prepVideo();
+  try{ await v.play(); }catch(e){
+    // iOS may reject play() outside the original tap gesture (getUserMedia
+    // await breaks the gesture chain); retry once on next user touch.
+    const retry=()=>{ v.play().catch(()=>{}); removeEventListener("pointerdown",retry); };
+    addEventListener("pointerdown",retry);
+  }
+}
 async function startCam(){
-  if(camReady) return true;
+  if(camReady){ playCam(); return true; }
   try{
     const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment",width:{ideal:1280},height:{ideal:720}},audio:false});
-    $("cam").srcObject=s; await $("cam").play(); camReady=true; return true;
+    const v=prepVideo(); v.srcObject=s; await playCam(); camReady=true; return true;
   }catch(e){ return false; }
 }
+// iOS native fullscreen would hide all DOM (canvas/HUD); exit immediately if entered.
+$("cam").addEventListener("webkitbeginfullscreen",()=>{ try{$("cam").webkitExitFullscreen&&$("cam").webkitExitFullscreen();}catch(e){} playCam(); });
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden&&camReady) playCam(); });
+addEventListener("pageshow",()=>{ if(camReady) playCam(); });
 
 /* ---------- pose model ---------- */
 let landmarker=null, poseErr=null, poseLoading=null;
@@ -313,9 +341,13 @@ function headCircle(lm,t){
   const shoulderW=Math.hypot(ls.x-rs.x,ls.y-rs.y);
   return {x:nose.x,y:nose.y,r:Math.max(shoulderW*.42,26)};
 }
+const DPR=Math.min(devicePixelRatio||1,2);
 function drawOverlay(lm){
-  const cv=$("overlay"); cv.width=innerWidth; cv.height=innerHeight;
-  const ctx=cv.getContext("2d"); ctx.clearRect(0,0,cv.width,cv.height);
+  const cv=$("overlay");
+  const w=Math.round(innerWidth*DPR), h=Math.round(innerHeight*DPR);
+  if(cv.width!==w||cv.height!==h){ cv.width=w; cv.height=h; }
+  const ctx=cv.getContext("2d"); ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.clearRect(0,0,innerWidth,innerHeight);
   if(G.mode==="solo") drawDrones(ctx);
   if(!lm||!G.debug) return;
   const t=coverTransform(), box=torsoBox(lm,t), head=headCircle(lm,t);
