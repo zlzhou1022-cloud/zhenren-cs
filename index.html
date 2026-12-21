@@ -142,6 +142,8 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
     <input type="range" id="sensRange" min="0.8" max="1.2" step="0.01">
     <label><span>延迟预测</span><span id="predVal"></span></label>
     <input type="range" id="predRange" min="0" max="80" step="2">
+    <label style="display:flex;justify-content:space-between;align-items:center;margin:8px 0">
+      <span>横屏方向反转</span><input type="checkbox" id="landFlip" style="width:22px;height:22px"></label>
     <div class="row"><button class="btn alt" id="calibBtn">一键校准（回正）</button><button class="btn ghost" id="calCloseBtn">关闭</button></div>
   </div>
   <div id="cross"><div class="ring"></div></div>
@@ -251,12 +253,22 @@ async function tryLandscapeLock(){  // user-gesture only; best effort
 }
 
 /* ---------- audio ---------- */
-let AC=null;
-function audio(){ if(!AC) AC=new (window.AudioContext||window.webkitAudioContext)(); if(AC.state==="suspended")AC.resume(); return AC; }
-function tone(f0,f1,dur,type="square",vol=.15){ try{const ac=audio(),o=ac.createOscillator(),g=ac.createGain();
+let AC=null, masterGain=null, noiseBuf=null, liveVoices=0;
+function audio(){ if(!AC){ AC=new (window.AudioContext||window.webkitAudioContext)();
+    masterGain=AC.createGain(); masterGain.gain.value=.9; masterGain.connect(AC.destination); }
+  if(AC.state==="suspended")AC.resume(); return AC; }
+/* MG spray freeze fix (2026-12-21): at 55ms/shot the old code created
+   ~4 fresh WebAudio nodes + a fresh noise buffer per shot and never
+   disconnected them; iOS Safari saturates and the main thread stalls.
+   Now: shared noise buffer, master gain, every node disconnects on
+   ended, hard voice cap, and gun/ping sounds throttled below fire rate. */
+function tone(f0,f1,dur,type="square",vol=.15){ try{
+  if(liveVoices>24) return; const ac=audio(),o=ac.createOscillator(),g=ac.createGain();
   o.type=type;o.frequency.setValueAtTime(f0,ac.currentTime);o.frequency.exponentialRampToValueAtTime(Math.max(f1,1),ac.currentTime+dur);
   g.gain.setValueAtTime(vol,ac.currentTime);g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+dur);
-  o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+dur);}catch(e){} }
+  o.connect(g); g.connect(masterGain); liveVoices++;
+  o.onended=()=>{ liveVoices--; try{o.disconnect();g.disconnect();}catch(e){} };
+  o.start();o.stop(ac.currentTime+dur+.02);}catch(e){} }
 const sShoot=()=>{tone(900,120,.12,"sawtooth",.18);};
 const sHit=crit=>tone(crit?1600:1200,crit?2200:1600,.09,"sine",.2);
 const sHurt=()=>tone(220,70,.25,"sawtooth",.22);
@@ -307,7 +319,10 @@ function closeWeapons(){ weaponMenuOpen=false; $("weapons").classList.add("hidde
 $("weaponPickBtn").onclick=openWeapons;
 $("weaponBtn").onclick=openWeapons;
 $("weaponCloseBtn").onclick=closeWeapons;
-const sWeapon=()=>{ const [f,v,base]=weapon.snd;
+let lastGunSnd=0;
+const sWeapon=()=>{ const now=performance.now();
+  if(now-lastGunSnd<65) return; lastGunSnd=now;  // below MG fire rate
+  const [f,v,base]=weapon.snd;
   noiseBurst(.11,f,v); tone(base,base*.32,.1,"triangle",.38); };
 
 /* ---------- camera ---------- */
@@ -375,12 +390,15 @@ let mqttClient=null, pingTimer=null, rafId=null, lastPose=null, lastPoseAt=0;
 
 function show(id){["home","lobby","result"].forEach(s=>$(s).classList.toggle("hidden",s!==id));}
 function banner(t,ms=1600){$("banner").textContent=t;setTimeout(()=>{if($("banner").textContent===t)$("banner").textContent="";},ms);}
+const hudCache={};
+function setHud(id,val,prop){ const k=id+prop; if(hudCache[k]===val) return; hudCache[k]=val;
+  if(prop==="text") $(id).textContent=val; else $(id).style[prop]=val; }
 function updateHud(){
-  $("hpfill").style.width=Math.max(G.hp,0)+"%";
-  $("hpfill").style.background=G.hp>50?"#2ecc71":G.hp>25?"#f39c12":"#e74c3c";
-  $("hptext").textContent="HP "+Math.max(G.hp,0)+(G.dead?"（已阵亡，等待复活）":"");
-  $("ammo").textContent=(G.reloading?"换弹中…":G.ammo+" / ∞");
-  $("scorePill").textContent=G.mode==="solo"?`得分 ${solo.score} · 第 ${solo.wave} 波`:`我 ${G.kills} : ${G.oppKills} ${G.oppName}`;
+  setHud("hpfill",Math.max(G.hp,0)+"%","width");
+  setHud("hpfill",G.hp>50?"#2ecc71":G.hp>25?"#f39c12":"#e74c3c","background");
+  setHud("hptext","HP "+Math.max(G.hp,0)+(G.dead?"（已阵亡，等待复活）":""),"text");
+  setHud("ammo",(G.reloading?"换弹中…":G.ammo+" / ∞"),"text");
+  setHud("scorePill",G.mode==="solo"?`得分 ${solo.score} · 第 ${solo.wave} 波`:`我 ${G.kills} : ${G.oppKills} ${G.oppName}`,"text");
 }
 selectWeapon(weapon.id);  // sync labels with saved weapon
 
@@ -532,8 +550,15 @@ function checkHit(){
 }
 
 /* ---------- shooting ---------- */
-function dmgPop(txt,crit){ const d=document.createElement("div"); d.className="dmgnum"+(crit?" crit":"");
-  d.textContent=txt; $("hud").appendChild(d); setTimeout(()=>d.remove(),850); }
+const dmgPool=[]; let lastDmgPop=0;
+function dmgPop(txt,crit){ const now=performance.now();
+  if(!crit&&now-lastDmgPop<130) return; lastDmgPop=now;  // MG: no DOM churn per bullet
+  let d=dmgPool.find(x=>!x.isConnected);
+  if(!d){ if(dmgPool.length>=6) d=dmgPool[0]; else { d=document.createElement("div"); dmgPool.push(d); } }
+  d.className="dmgnum"+(crit?" crit":""); d.textContent=txt;
+  d.style.animation="none"; void d.offsetWidth; d.style.animation="";
+  $("hud").appendChild(d);
+  clearTimeout(d._t); d._t=setTimeout(()=>d.remove(),850); }
 function fire(){
   if(!G.playing||G.dead||isPortrait||weaponMenuOpen) return;
   const now=Date.now(); if(now-G.lastShot<weapon.rate) return; G.lastShot=now;
@@ -541,13 +566,13 @@ function fire(){
   if(G.ammo<=0){ sEmpty(); reload(); return; }
   G.ammo--; bloom=Math.min(30,bloom+weapon.spread*.55); gunKick=Math.min(16,gunKick+weapon.recoil*1.6);
   if(G.mode!=="solo"){ sWeapon(); FX.muzzle=now; FX.muzzleSize=weapon.muzzle; FX.shake=Math.max(FX.shake,weapon.recoil); }
-  buzz(weapon.id==="mg"?18:30); updateHud();
+  if(weapon.id!=="mg"||now-(fire._buzz||0)>140){ fire._buzz=now; buzz(weapon.id==="mg"?18:30); } updateHud();
   if(G.mode==="solo"){ soloShoot(); }
   else{
     const hit=checkHit();
     if(hit){ hit.dmg=Math.max(1,Math.round(hit.dmg*weapon.duoMul));
       sHit(hit.crit); dmgPop("-"+hit.dmg+(hit.crit?" 爆头":""),hit.crit);
-      $("hitmark").style.opacity=1; setTimeout(()=>$("hitmark").style.opacity=0,160);
+      $("hitmark").style.opacity=1; FX.hitmarkUntil=Date.now()+160;
       send({t:"hit",dmg:hit.dmg,crit:hit.crit,name:myName()});
       setTimeout(()=>send({t:"score",kills:G.kills,name:myName()}),600);
     }
@@ -610,9 +635,19 @@ function qRotate(q,v){ // v: [x,y,z]
           v[1]+q.w*ty+(q.z*tx-q.x*tz),
           v[2]+q.w*tz+(q.x*ty-q.y*tx)]; }
 function qFromOrientation(alpha,beta,gamma,screenAngle){
-  // device frame -> earth frame, then screen rotation about device z
+  // device frame -> earth frame, then screen rotation about device z.
+  // SIGN: screen.orientation.angle is how far the CONTENT rotated
+  // clockwise inside the device, so the screen-aligned camera frame is
+  // Rz(-angle) in device coords (same convention as three.js
+  // DeviceOrientationControls). Using +angle is invisible in portrait
+  // (angle=0) but flips landscape by 180deg: targets move WITH the
+  // camera instead of against the background (Zhou, 2026-12-21).
+  // Verified by physical simulation: portrait facing north
+  // (a0/b90/g0), rotate to landscape both ways, yaw left 10deg ->
+  // fixed target must move RIGHT on screen; only -angle does that
+  // for both angle=90 and angle=270.
   let q=qMul(qAxis(0,0,1,alpha),qMul(qAxis(1,0,0,beta),qAxis(0,1,0,gamma)));
-  if(screenAngle) q=qMul(q,qAxis(0,0,1,screenAngle));
+  if(screenAngle) q=qMul(q,qAxis(0,0,1,-screenAngle));
   return qNorm(q);
 }
 function qSlerp(a,b,t){
@@ -672,12 +707,12 @@ function projectDir(dCam,f,sw,sh){ // perspective divide; dCam z<0 is in front
 const AR={gyroOn:false,permAsked:false,rawQ:null,prevRawQ:null,prevRawT:0,
   omega:[0,0,0],dispQ:null,refQ:null,needRef:true,qRefToCam:null,
   dragYaw:0,dragPitch:0,trackW:0,trackH:0,lastFrameT:0,
-  fov:72,sens:1,predMs:40,fovTouched:false};
+  fov:72,sens:1,predMs:40,fovTouched:false,landFlip:false};
 try{ const saved=JSON.parse(localStorage.getItem("zhenren-cs-ar")||"null");
   if(saved){ AR.fov=saved.fov??AR.fov; AR.sens=saved.sens??1;
-    AR.predMs=saved.predMs??40; AR.fovTouched=!!saved.fovTouched; } }catch(e){}
+    AR.predMs=saved.predMs??40; AR.fovTouched=!!saved.fovTouched; AR.landFlip=!!saved.landFlip; } }catch(e){}
 function saveAR(){ try{ localStorage.setItem("zhenren-cs-ar",JSON.stringify(
-  {fov:AR.fov,sens:AR.sens,predMs:AR.predMs,fovTouched:AR.fovTouched})); }catch(e){} }
+  {fov:AR.fov,sens:AR.sens,predMs:AR.predMs,fovTouched:AR.fovTouched,landFlip:AR.landFlip})); }catch(e){} }
 function videoDims(){ const v=$("cam");
   return {vw:v.videoWidth||AR.trackW||1280, vh:v.videoHeight||AR.trackH||720}; }
 function maybeDefaultFov(){ // iPhone rear main ~72deg HFOV landscape frame;
@@ -698,7 +733,7 @@ function screenAngle(){ try{
 function onOrient(e){
   if(e.alpha==null||e.beta==null||e.gamma==null) return;
   const now=performance.now();
-  const q=qFromOrientation(e.alpha,e.beta,e.gamma,screenAngle());
+  const q=qFromOrientation(e.alpha,e.beta,e.gamma,screenAngle()*(AR.landFlip?-1:1));
   if(AR.prevRawQ){
     const dt=(now-AR.prevRawT)/1000;
     if(dt>0.002&&dt<0.25){
@@ -766,12 +801,15 @@ function syncCalUI(){
   $("fovRange").value=AR.fov; $("fovVal").textContent=AR.fov.toFixed(1)+"°";
   $("sensRange").value=AR.sens; $("sensVal").textContent=AR.sens.toFixed(2);
   $("predRange").value=AR.predMs; $("predVal").textContent=AR.predMs+"ms";
+  $("landFlip").checked=!!AR.landFlip;
 }
 $("calBtn").onclick=()=>{ syncCalUI(); $("calPanel").classList.toggle("hidden"); };
 $("calCloseBtn").onclick=()=>$("calPanel").classList.add("hidden");
 $("fovRange").addEventListener("input",e=>{ AR.fov=+e.target.value; AR.fovTouched=true; syncCalUI(); saveAR(); });
 $("sensRange").addEventListener("input",e=>{ AR.sens=+e.target.value; syncCalUI(); saveAR(); });
 $("predRange").addEventListener("input",e=>{ AR.predMs=+e.target.value; syncCalUI(); saveAR(); });
+$("landFlip").addEventListener("change",e=>{ AR.landFlip=e.target.checked;
+  AR.dispQ=null; AR.prevRawQ=null; captureRef(); saveAR(); });
 $("calibBtn").onclick=()=>{ captureRef(); AR.dragYaw=0; AR.dragPitch=0;
   banner("已校准：当前朝向为正前方",1400); };
 syncCalUI();
@@ -855,28 +893,35 @@ function whiteSilhouette(img){ const c=document.createElement("canvas"); c.width
   const x=c.getContext("2d"); x.drawImage(img,0,0); x.globalCompositeOperation="source-in"; x.fillStyle="#ffffff"; x.fillRect(0,0,c.width,c.height); return c; }
 [[window.DRONE_PNG,v=>droneSprite=v,true],[window.DRONE_ELITE_PNG,v=>droneElite=v,false]].forEach(([src,set,isMain])=>{
   if(!src)return; const img=new Image(); img.onload=()=>{ set(img); if(isMain){ droneFlash=whiteSilhouette(img); dronePNG=true; } }; img.src=src; });
-const FX={parts:[],tracers:[],rings:[],fireballs:[],debris:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0};
+const FX={parts:[],tracers:[],rings:[],fireballs:[],debris:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0,partCap:240,hitmarkUntil:0};
 function burst(x,y,n,colors,spd,life,size,grav=0){
   for(let i=0;i<n;i++){ const a=Math.random()*6.283,v=spd*(.3+Math.random());
     FX.parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-40,life:life*(.5+Math.random()),
       max:life,c:colors[i%colors.length],s:size*(.5+Math.random()),g:grav}); }
-  if(FX.parts.length>420) FX.parts.splice(0,FX.parts.length-420);
+  const cap=FX.partCap||240; if(FX.parts.length>cap) FX.parts.splice(0,FX.parts.length-cap);
 }
 function noiseBurst(dur,freq,vol,type="lowpass"){
-  try{ const ac=audio(),n=ac.sampleRate*dur,buf=ac.createBuffer(1,n,ac.sampleRate),
-    d=buf.getChannelData(0);
-    for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
-    const src=ac.createBufferSource(); src.buffer=buf;
+  try{ if(liveVoices>24) return; const ac=audio();
+    if(!noiseBuf){ noiseBuf=ac.createBuffer(1,ac.sampleRate,ac.sampleRate);
+      const d=noiseBuf.getChannelData(0);
+      for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1; }
+    const src=ac.createBufferSource(); src.buffer=noiseBuf;
+    src.playbackRate.value=.9+Math.random()*.2;
     const f=ac.createBiquadFilter(); f.type=type; f.frequency.value=freq;
     const g=ac.createGain(); g.gain.setValueAtTime(vol,ac.currentTime);
     g.gain.exponentialRampToValueAtTime(.001,ac.currentTime+dur);
-    src.connect(f).connect(g).connect(ac.destination); src.start(); }catch(e){}
+    src.connect(f); f.connect(g); g.connect(masterGain); liveVoices++;
+    src.onended=()=>{ liveVoices--; try{src.disconnect();f.disconnect();g.disconnect();}catch(e){} };
+    src.start(ac.currentTime,Math.random()*.5,dur+.02); }catch(e){}
 }
 const sGun=()=>{ noiseBurst(.13,3200,.5); tone(150,45,.11,"triangle",.4); };
-const sPing=()=>{ tone(2300,1700,.07,"square",.12); noiseBurst(.05,6000,.15,"highpass"); };
+let lastPingSnd=0;
+const sPing=()=>{ const now=performance.now(); if(now-lastPingSnd<95) return;
+  lastPingSnd=now; tone(2300,1700,.07,"square",.12); noiseBurst(.05,6000,.15,"highpass"); };
 const sExplode=()=>{ noiseBurst(.55,420,.8); tone(110,28,.5,"sine",.6); };
 function drawFX(ctx,dt){
   const now=Date.now();
+  if(FX.hitmarkUntil&&now>FX.hitmarkUntil){ FX.hitmarkUntil=0; $("hitmark").style.opacity=0; }
   // tracers
   FX.tracers=FX.tracers.filter(t=>now-t.at<90);
   for(const t of FX.tracers){ const k=1-(now-t.at)/90;
@@ -929,7 +974,7 @@ function drawGun(ctx){
   if(!G.playing) return;
   gunKick*=.78; if(gunKick<.1)gunKick=0;
   bloom*=.90; if(bloom<.2)bloom=0;
-  const ring=document.querySelector("#cross .ring");
+  const ring=drawGun._ring||(drawGun._ring=document.querySelector("#cross .ring"));
   if(ring) ring.style.inset=(14-bloom*.45)+"px";  // crosshair spread bloom
   const cx=innerWidth*.58, by=innerHeight+6+gunKick*1.4, k=gunKick;
   ctx.save(); ctx.translate(cx,by); ctx.rotate(-.06-k*.004);
@@ -993,7 +1038,7 @@ function drawDrones(ctx){
     const size=d.r*3.1, tilt=Math.max(-.35,Math.min(.35,(d.kvx||0)*.02))
       +Math.sin(now/420+d.wp)*.05
       +(damaged?.16+Math.sin(now/130+d.wy)*.09:0);  // listing + wobble when damaged
-    if(damaged&&now-d.lastSmoke>90){ d.lastSmoke=now;  // smoke trail
+    if(damaged&&now-d.lastSmoke>90&&FX.parts.length<FX.partCap){ d.lastSmoke=now;  // smoke trail
       FX.parts.push({x:p.x+(Math.random()-.5)*d.r,y:p.y-d.r*.5,
         vx:(Math.random()-.5)*22,vy:-46-Math.random()*30,
         life:.9,max:.9,c:"rgba(70,76,84,.55)",s:d.r*.22,g:-30}); }
@@ -1002,9 +1047,9 @@ function drawDrones(ctx){
         ["#ffe27a","#ffffff","#ff9f43"],190,.28,2.2,420); }
     ctx.save(); ctx.translate(p.x,p.y+bobY); ctx.rotate(tilt);
     if(dronePNG){ const w=size*1.5,h=w*385/640;
-      ctx.shadowColor="rgba(0,0,0,.45)"; ctx.shadowBlur=18; ctx.shadowOffsetY=10;
+      ctx.fillStyle="rgba(0,0,0,.28)";  // cheap ellipse shadow (shadowBlur stalls iOS canvas)
+      ctx.beginPath(); ctx.ellipse(0,h*.42,w*.34,h*.10,0,0,7); ctx.fill();
       ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-w/2,-h/2,w,h);
-      ctx.shadowColor="transparent"; ctx.shadowBlur=0; ctx.shadowOffsetY=0;
     } else {
       ctx.drawImage(d.hitFlash>now?droneFlash:(d.elite?droneElite:droneSprite),-size/2,-size/2,size,size);
       ctx.strokeStyle="rgba(235,245,252,.55)"; ctx.lineWidth=Math.max(1.4,d.r*.045);
@@ -1042,14 +1087,15 @@ function soloShoot(tx,ty){
     if(dist<d.r*1.3&&dist<bd){bd=dist;best=d;bp=p;} }
   FX.tracers.push({x0:innerWidth/2,y0:innerHeight-70,
     x1:best?bp.x:cx,y1:best?bp.y:cy,at:now});
+  if(FX.tracers.length>20) FX.tracers.splice(0,FX.tracers.length-20);
   if(!best) return;
   best.hp-=weapon.dmg; best.hitFlash=now+130;
   dmgPop("-"+weapon.dmg,false);
   best.kvx=(best.kvx||0)+(bp.x<innerWidth/2?-7:7);      // knockback wobble
   best.wy+=wrap180(best.wy-CAM.yaw)>0?1.6:-1.6; best.wp+=1.1;
-  burst(bp.x,bp.y,16,["#ffd166","#ff9f43","#ffffff"],230,.4,3,500);
+  burst(bp.x,bp.y,weapon.id==="mg"?6:16,["#ffd166","#ff9f43","#ffffff"],230,.4,3,500);
   sPing(); buzz(45); FX.shake=Math.max(FX.shake,6);
-  $("hitmark").style.opacity=1; setTimeout(()=>$("hitmark").style.opacity=0,160);
+  $("hitmark").style.opacity=1; FX.hitmarkUntil=Date.now()+160;
   if(best.hp<=0){
     solo.drones.splice(solo.drones.indexOf(best),1);
     FX.combo=(now<FX.comboUntil)?FX.combo+1:1; FX.comboUntil=now+2600;
@@ -1064,7 +1110,8 @@ function soloShoot(tx,ty){
         s:8+Math.random()*16,c:best.elite?"#8a6a24":"#2a3138"}); }
     FX.rings.push({x:bp.x,y:bp.y,at:now,max:best.r*4.6});
     FX.rings.push({x:bp.x,y:bp.y,at:now+70,max:best.r*3.2});
-    FX.shake=17; FX.hitstopUntil=now+80; sExplode(); buzz([80,40,110]);
+    if(FX.debris.length>60)FX.debris.splice(0,FX.debris.length-60);
+    FX.shake=17; FX.hitstopUntil=Math.max(FX.hitstopUntil,now+80); sExplode(); buzz([80,40,110]);
   }
   updateHud();
 }
@@ -1103,8 +1150,15 @@ let pauseLastT=0;
 function startLoop(){
   cancelAnimationFrame(rafId);
   pauseLastT=0;
+  let lastTickT=performance.now(), slowFrames=0;
   const tick=()=>{
     if(!G.playing) return;
+    { const nowT=performance.now(), frameMs=nowT-lastTickT; lastTickT=nowT;
+      // watchdog: sustained slow frames -> shed particles / lower cap
+      if(frameMs>42){ if(++slowFrames>=4){ FX.partCap=110;
+        if(FX.parts.length>110) FX.parts.splice(0,FX.parts.length-110);
+        FX.tracers.length=Math.min(FX.tracers.length,6); } }
+      else if(frameMs<24&&slowFrames>0){ if(--slowFrames===0) FX.partCap=240; } }
     if(isPortrait||weaponMenuOpen){  // pause in portrait / weapon menu; shift deadlines
       const now=Date.now();
       if(pauseLastT){ const d=now-pauseLastT;
