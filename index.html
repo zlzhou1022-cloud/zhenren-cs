@@ -64,6 +64,14 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 .dmgnum{position:absolute;left:50%;top:42%;transform:translateX(-50%);font-size:26px;font-weight:800;color:#ffd166;text-shadow:0 2px 6px #000;animation:rise .8s forwards;pointer-events:none}
 .dmgnum.crit{color:#ff3b30;font-size:34px}
 @keyframes rise{to{transform:translate(-50%,-56px);opacity:0}}
+#calBtn{position:absolute;right:12px;top:calc(env(safe-area-inset-top) + 96px);pointer-events:auto;border:1px solid rgba(255,255,255,.4);background:rgba(0,0,0,.45);color:#fff;border-radius:999px;padding:6px 12px;font-size:15px}
+#calPanel{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom) + 150px);transform:translateX(-50%);width:min(92vw,340px);background:rgba(8,12,16,.92);border:1px solid rgba(255,255,255,.22);border-radius:16px;padding:14px 16px;pointer-events:auto;z-index:35;text-align:left}
+#calPanel h3{margin:0 0 4px;font-size:15px}
+#calPanel .hint{font-size:12px;color:#9fb4bd;line-height:1.5;margin-bottom:8px}
+#calPanel label{margin:10px 0 2px;color:#e8f0f2;font-size:13px;display:flex;justify-content:space-between}
+#calPanel input[type=range]{width:100%;padding:0;accent-color:#ff5a3c;height:28px}
+#calPanel .row{margin-top:10px}
+#calPanel .btn{padding:11px;margin-top:0;font-size:15px}
 #poseHint{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom) + 132px);transform:translateX(-50%);background:rgba(0,0,0,.5);padding:5px 14px;border-radius:999px;font-size:13px;white-space:nowrap}
 </style>
 </head>
@@ -76,6 +84,18 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
   <div id="topbar"><span class="pill" id="scorePill">我 0 : 0 对手</span><span class="pill" id="timerPill">3:00</span></div>
   <button id="debugBtn">骨骼框：开</button>
   <button id="quitBtn">退出</button>
+  <button id="calBtn" title="AR校准">⚙</button>
+  <div id="calPanel" class="hidden">
+    <h3>AR 校准</h3>
+    <div class="hint">对着一个固定点（门框/海报）慢慢左右转手机：无人机相对背景往哪边漂，就调「视角FOV」直到它钉住不动。快速转手机时无人机跟不上或冲过头，调「延迟预测」。</div>
+    <label><span>视角FOV</span><span id="fovVal"></span></label>
+    <input type="range" id="fovRange" min="40" max="90" step="0.5">
+    <label><span>灵敏度</span><span id="sensVal"></span></label>
+    <input type="range" id="sensRange" min="0.8" max="1.2" step="0.01">
+    <label><span>延迟预测</span><span id="predVal"></span></label>
+    <input type="range" id="predRange" min="0" max="80" step="2">
+    <div class="row"><button class="btn alt" id="calibBtn">一键校准（回正）</button><button class="btn ghost" id="calCloseBtn">关闭</button></div>
+  </div>
   <div id="cross"><div class="ring"></div></div>
   <div id="hitmark"></div>
   <div id="banner"></div>
@@ -179,7 +199,10 @@ async function startCam(){
   if(camReady){ playCam(); return true; }
   try{
     const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment",width:{ideal:1280},height:{ideal:720}},audio:false});
-    const v=prepVideo(); v.srcObject=s; await playCam(); camReady=true; return true;
+    const v=prepVideo(); v.srcObject=s;
+    try{ const st=s.getVideoTracks()[0].getSettings(); AR.trackW=st.width||0; AR.trackH=st.height||0; }catch(e){}
+    v.addEventListener("loadedmetadata",maybeDefaultFov,{once:true});
+    await playCam(); camReady=true; maybeDefaultFov(); return true;
   }catch(e){ return false; }
 }
 // iOS native fullscreen would hide all DOM (canvas/HUD); exit immediately if entered.
@@ -300,7 +323,7 @@ function beginMatch(endsAt){
 }
 function endMatch(){
   G.playing=false; cancelAnimationFrame(rafId);
-  $("hud").classList.add("hidden");
+  $("hud").classList.add("hidden"); $("calPanel").classList.add("hidden");
   const win=G.mode==="solo"?null:G.kills>G.oppKills;
   $("resultTitle").textContent=G.mode==="solo"?"游戏结束":win?"🏆 你赢了！":G.kills===G.oppKills?"平局":"你输了，再接再厉";
   $("resultText").textContent=G.mode==="solo"?`得分 ${solo.score}，打到第 ${solo.wave} 波`:`击倒 ${G.kills} : ${G.oppKills}，阵亡 ${G.deaths} 次`;
@@ -309,7 +332,7 @@ function endMatch(){
 function leaveAll(){
   if(mqttClient){ send({t:"leave"}); mqttClient.end(true); mqttClient=null; }
   clearInterval(pingTimer); G.playing=false; cancelAnimationFrame(rafId);
-  $("hud").classList.add("hidden"); show("home");
+  $("hud").classList.add("hidden"); $("calPanel").classList.add("hidden"); show("home");
 }
 $("quitBtn").onclick=leaveAll;
 $("homeBtn").onclick=()=>{show("home");};
@@ -395,28 +418,149 @@ function reload(){ if(G.reloading||G.ammo===12) return; G.reloading=true; sReloa
 $("fire").addEventListener("pointerdown",e=>{e.preventDefault();fire();});
 $("reloadBtn").onclick=reload;
 $("debugBtn").onclick=()=>{G.debug=!G.debug;$("debugBtn").textContent="骨骼框："+(G.debug?"开":"关");};
-const aimOn=e=>{e.preventDefault();$("cam").style.transform="scale(1.8)";};
-const aimOff=()=>{$("cam").style.transform="scale(1)";};
+let aiming=false;
+const aimOn=e=>{e.preventDefault();aiming=true;$("cam").style.transform="scale(1.8)";};
+const aimOff=()=>{aiming=false;$("cam").style.transform="scale(1)";};
 $("aimBtn").addEventListener("pointerdown",aimOn);
 addEventListener("pointerup",aimOff);
 
 
-/* ---------- gyro-anchor-v1: world-anchored projection ----------
-   Targets live in world yaw/pitch (degrees) relative to a reference
-   orientation captured at game start. Camera yaw/pitch come from
-   deviceorientation; projection is pinhole with ~60deg horizontal FOV.
+/* ---------- gyro-anchor-v2: quaternion AR projection ----------
+   True 3D math, no yaw/pitch approximation:
+   - Camera orientation is a quaternion from deviceorientation
+     (W3C alpha/beta/gamma, R = Rz(a)Rx(b)Ry(g)) + screen angle, so
+     tilt/roll no longer distort the projection and beta~90 (upright)
+     has no gimbal singularity in the stored orientation.
+   - Targets are direction vectors in the reference camera frame
+     captured at game start; projected with perspective divide.
+   - Focal length matches the object-fit:cover cropped video:
+     f = ((videoW/2)/tan(fullFrameHFOV/2)) * coverScale, so a degree
+     of phone rotation moves a target exactly as far as it moves the
+     background. Full-frame HFOV is user-calibratable (⚙ panel).
+   - Drift fix: orientation smoothing is nearly removed (it trailed
+     behind fast movement, dragging targets with the camera). Instead
+     angular velocity is estimated from successive samples and the
+     orientation is extrapolated ~40ms ahead to cancel sensor+render
+     latency; horizon is calibratable.
    Fallback when gyro is denied/unavailable: drag to look around. */
-const AR={gyroOn:false,permAsked:false,rawYaw:0,rawPitch:0,haveRaw:false,
-  camYaw:0,camPitch:0,refYaw:null,refPitch:0,dragYaw:0,dragPitch:0};
+/* AR-MATH-BEGIN (pure, unit-tested in node) */
+const D2R=Math.PI/180, R2D=180/Math.PI;
 const wrap180=a=>((a+540)%360)-180;
-const pxPerDeg=()=>innerWidth/60;               // ~60deg horizontal FOV
+function qAxis(ax,ay,az,deg){ const h=deg*D2R/2,s=Math.sin(h);
+  return {x:ax*s,y:ay*s,z:az*s,w:Math.cos(h)}; }
+function qMul(a,b){ return {
+  x:a.w*b.x+a.x*b.w+a.y*b.z-a.z*b.y,
+  y:a.w*b.y-a.x*b.z+a.y*b.w+a.z*b.x,
+  z:a.w*b.z+a.x*b.y-a.y*b.x+a.z*b.w,
+  w:a.w*b.w-a.x*b.x-a.y*b.y-a.z*b.z }; }
+const qInv=q=>({x:-q.x,y:-q.y,z:-q.z,w:q.w});
+function qNorm(q){ const n=Math.hypot(q.x,q.y,q.z,q.w)||1;
+  return {x:q.x/n,y:q.y/n,z:q.z/n,w:q.w/n}; }
+function qRotate(q,v){ // v: [x,y,z]
+  const tx=2*(q.y*v[2]-q.z*v[1]), ty=2*(q.z*v[0]-q.x*v[2]), tz=2*(q.x*v[1]-q.y*v[0]);
+  return [v[0]+q.w*tx+(q.y*tz-q.z*ty),
+          v[1]+q.w*ty+(q.z*tx-q.x*tz),
+          v[2]+q.w*tz+(q.x*ty-q.y*tx)]; }
+function qFromOrientation(alpha,beta,gamma,screenAngle){
+  // device frame -> earth frame, then screen rotation about device z
+  let q=qMul(qAxis(0,0,1,alpha),qMul(qAxis(1,0,0,beta),qAxis(0,1,0,gamma)));
+  if(screenAngle) q=qMul(q,qAxis(0,0,1,screenAngle));
+  return qNorm(q);
+}
+function qSlerp(a,b,t){
+  let d=a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w;
+  if(d<0){ b={x:-b.x,y:-b.y,z:-b.z,w:-b.w}; d=-d; }
+  if(d>0.9995) return qNorm({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t,
+                             z:a.z+(b.z-a.z)*t,w:a.w+(b.w-a.w)*t});
+  const th=Math.acos(Math.min(1,d)), s=Math.sin(th);
+  const wa=Math.sin((1-t)*th)/s, wb=Math.sin(t*th)/s;
+  return {x:a.x*wa+b.x*wb,y:a.y*wa+b.y*wb,z:a.z*wa+b.z*wb,w:a.w*wa+b.w*wb};
+}
+function qScaleAngle(q,k){ // scale rotation angle about same axis
+  let {x,y,z,w}=q; if(w<0){x=-x;y=-y;z=-z;w=-w;}
+  const s=Math.hypot(x,y,z); if(s<1e-9) return {x:0,y:0,z:0,w:1};
+  const ang=2*Math.atan2(s,w)*k, ns=Math.sin(ang/2)/s;
+  return {x:x*ns,y:y*ns,z:z*ns,w:Math.cos(ang/2)};
+}
+function qAngVel(qPrev,qNow,dt){ // earth-frame angular velocity vector rad/s
+  if(dt<=0) return [0,0,0];
+  let dq=qMul(qNow,qInv(qPrev));
+  if(dq.w<0) dq={x:-dq.x,y:-dq.y,z:-dq.z,w:-dq.w};
+  const s=Math.hypot(dq.x,dq.y,dq.z);
+  if(s<1e-9) return [0,0,0];
+  const ang=2*Math.atan2(s,dq.w), k=ang/(s*dt);
+  return [dq.x*k,dq.y*k,dq.z*k];
+}
+function qExtrapolate(q,omega,dt){ // rotate q by omega*dt (earth frame)
+  const rate=Math.hypot(omega[0],omega[1],omega[2]);
+  if(rate<1e-6||dt<=0) return q;
+  const capped=Math.min(rate,6.3); // cap 360deg/s against sample spikes
+  const dq=qAxis(omega[0]/rate,omega[1]/rate,omega[2]/rate,capped*dt*R2D);
+  return qNorm(qMul(dq,q));
+}
+function dirFromYawPitch(yawDeg,pitchDeg){ // ref camera frame: x right,y up,z back
+  const y=yawDeg*D2R,p=pitchDeg*D2R;
+  return [Math.sin(y)*Math.cos(p),Math.sin(p),-Math.cos(y)*Math.cos(p)];
+}
+function focalPxCalc(vw,vh,sw,sh,hfovDeg,zoom){
+  const fSensor=(vw/2)/Math.tan(hfovDeg*D2R/2);
+  const coverScale=Math.max(sw/vw,sh/vh);   // object-fit:cover crop
+  return fSensor*coverScale*(zoom||1);
+}
+function projectDir(dCam,f,sw,sh){ // perspective divide; dCam z<0 is in front
+  const depth=-dCam[2];
+  const yawRel=Math.atan2(dCam[0],depth)*R2D;
+  const pitchRel=Math.atan2(dCam[1],Math.hypot(dCam[0],dCam[2]))*R2D;
+  if(depth<0.08){ // beside/behind camera: park off-screen toward its side
+    return {x:sw/2+(dCam[0]>=0?1:-1)*(sw/2+80),
+            y:sh/2-Math.max(-1,Math.min(1,dCam[1]))*sh/2,
+            on:false,behind:true,yawRel,pitchRel};
+  }
+  const x=sw/2+f*dCam[0]/depth, y=sh/2-f*dCam[1]/depth;
+  return {x,y,on:x>-40&&x<sw+40&&y>-40&&y<sh+40,behind:false,yawRel,pitchRel};
+}
+/* AR-MATH-END */
+
+const AR={gyroOn:false,permAsked:false,rawQ:null,prevRawQ:null,prevRawT:0,
+  omega:[0,0,0],dispQ:null,refQ:null,needRef:true,qRefToCam:null,
+  dragYaw:0,dragPitch:0,trackW:0,trackH:0,lastFrameT:0,
+  fov:72,sens:1,predMs:40,fovTouched:false};
+try{ const saved=JSON.parse(localStorage.getItem("zhenren-cs-ar")||"null");
+  if(saved){ AR.fov=saved.fov??AR.fov; AR.sens=saved.sens??1;
+    AR.predMs=saved.predMs??40; AR.fovTouched=!!saved.fovTouched; } }catch(e){}
+function saveAR(){ try{ localStorage.setItem("zhenren-cs-ar",JSON.stringify(
+  {fov:AR.fov,sens:AR.sens,predMs:AR.predMs,fovTouched:AR.fovTouched})); }catch(e){} }
+function videoDims(){ const v=$("cam");
+  return {vw:v.videoWidth||AR.trackW||1280, vh:v.videoHeight||AR.trackH||720}; }
+function maybeDefaultFov(){ // iPhone rear main ~72deg HFOV landscape frame;
+  if(AR.fovTouched) return;          // portrait frame width sees ~50deg
+  const {vw,vh}=videoDims(); if(!vw||!vh) return;
+  AR.fov=vw>=vh?72:50; syncCalUI();
+}
+const focalPx=()=>{ const {vw,vh}=videoDims();
+  return focalPxCalc(vw,vh,innerWidth,innerHeight,AR.fov,aiming?1.8:1); };
+const effHalfFov=()=>{ const f=focalPx();
+  return {h:Math.atan((innerWidth/2)/f)*R2D, v:Math.atan((innerHeight/2)/f)*R2D}; };
+const pxPerDeg=()=>focalPx()*D2R;   // px per degree at screen center
+function screenAngle(){ try{
+    if(screen.orientation&&typeof screen.orientation.angle==="number")
+      return screen.orientation.angle;
+  }catch(e){}
+  return window.orientation||0; }
 function onOrient(e){
-  if(e.alpha==null||e.beta==null) return;
-  // alpha: CCW around z; heading (right-positive yaw) = -alpha.
-  // beta: 90 = phone upright; camera pitch up-positive = beta-90.
-  AR.rawYaw=wrap180(-e.alpha);
-  AR.rawPitch=Math.max(-80,Math.min(80,e.beta-90));
-  AR.haveRaw=true; AR.gyroOn=true;
+  if(e.alpha==null||e.beta==null||e.gamma==null) return;
+  const now=performance.now();
+  const q=qFromOrientation(e.alpha,e.beta,e.gamma,screenAngle());
+  if(AR.prevRawQ){
+    const dt=(now-AR.prevRawT)/1000;
+    if(dt>0.002&&dt<0.25){
+      const w=qAngVel(AR.prevRawQ,q,dt);
+      // smooth the velocity estimate (not the orientation) against jitter
+      AR.omega=AR.omega.map((o,i)=>o+(w[i]-o)*0.45);
+    }
+  }
+  AR.prevRawQ=q; AR.prevRawT=now; AR.rawQ=q;
+  AR.gyroOn=true;
 }
 function requestGyro(){  // must be called from a user gesture (iOS)
   if(AR.permAsked) return; AR.permAsked=true;
@@ -427,23 +571,37 @@ function requestGyro(){  // must be called from a user gesture (iOS)
     }else listen();
   }catch(e){}
 }
-function captureRef(){ AR.refYaw=null; }  // next frame with data sets reference
-function updateCamera(){  // called each frame; returns {yaw,pitch} rel. to ref
-  if(AR.gyroOn&&AR.haveRaw){
-    if(AR.refYaw===null){ AR.refYaw=AR.rawYaw; AR.refPitch=AR.rawPitch;
-      AR.camYaw=AR.rawYaw; AR.camPitch=AR.rawPitch; }
-    AR.camYaw+=wrap180(AR.rawYaw-AR.camYaw)*.28;      // smooth, wrap-safe
-    AR.camPitch+=(AR.rawPitch-AR.camPitch)*.28;
-    return {yaw:wrap180(AR.camYaw-AR.refYaw),pitch:AR.camPitch-AR.refPitch};
-  }
-  return {yaw:AR.dragYaw,pitch:AR.dragPitch};          // drag-look fallback
-}
+function captureRef(){ AR.needRef=true; }  // next frame sets reference frame
 let CAM={yaw:0,pitch:0};
-function project(wy,wp){  // world deg -> screen px + on-screen flag
-  const ppd=pxPerDeg();
-  const x=innerWidth/2+wrap180(wy-CAM.yaw)*ppd;
-  const y=innerHeight/2-(wp-CAM.pitch)*ppd;
-  return {x,y,on:x>-40&&x<innerWidth+40&&y>-40&&y<innerHeight+40};
+function updateCamera(){  // each rAF; latest sample + latency prediction
+  const now=performance.now();
+  const dt=AR.lastFrameT?Math.min(0.05,(now-AR.lastFrameT)/1000):1/60;
+  AR.lastFrameT=now;
+  let qEff,qRef;
+  if(AR.gyroOn&&AR.rawQ){
+    if(AR.needRef||!AR.refQ){ AR.refQ=AR.rawQ; AR.dispQ=AR.rawQ; AR.needRef=false; }
+    // predict ahead to cancel sensor+render latency; near-zero smoothing
+    // (heavy smoothing was the reported drift: targets dragged along
+    // with fast camera movement). Tiny slerp only kills sample jitter.
+    const qPred=qExtrapolate(AR.rawQ,AR.omega,AR.predMs/1000);
+    AR.dispQ=AR.dispQ?qSlerp(AR.dispQ,qPred,0.85):qPred;
+    qRef=AR.refQ;
+    const qRel=qMul(qInv(qRef),AR.dispQ);
+    qEff=qMul(qRef,qScaleAngle(qRel,AR.sens));
+  }else{ // drag-look fallback: virtual camera in ref frame
+    qRef={x:0,y:0,z:0,w:1};
+    qEff=qMul(qAxis(0,1,0,-AR.dragYaw),qAxis(1,0,0,AR.dragPitch));
+  }
+  AR.qRefToCam=qMul(qInv(qEff),qRef);
+  const fwd=qRotate(qMul(qInv(qRef),qEff),[0,0,-1]);
+  CAM={yaw:Math.atan2(fwd[0],-fwd[2])*R2D,
+       pitch:Math.asin(Math.max(-1,Math.min(1,fwd[1])))*R2D};
+  return CAM;
+}
+function project(wy,wp){  // world yaw/pitch deg -> screen px
+  if(!AR.qRefToCam) updateCamera();
+  const dCam=qRotate(AR.qRefToCam,dirFromYawPitch(wy,wp));
+  return projectDir(dCam,focalPx(),innerWidth,innerHeight);
 }
 function drawEdgeArrow(ctx,x,y){
   const m=34, cx=Math.max(m,Math.min(innerWidth-m,x)), cy=Math.max(m+40,Math.min(innerHeight-m-90,y));
@@ -455,6 +613,20 @@ function drawEdgeArrow(ctx,x,y){
   ctx.fillStyle="rgba(255,209,102,.95)"; ctx.font="bold 13px sans-serif";
   ctx.textAlign="center"; ctx.fillText("无人机",cx,cy+26);
 }
+/* calibration panel */
+function syncCalUI(){
+  $("fovRange").value=AR.fov; $("fovVal").textContent=AR.fov.toFixed(1)+"°";
+  $("sensRange").value=AR.sens; $("sensVal").textContent=AR.sens.toFixed(2);
+  $("predRange").value=AR.predMs; $("predVal").textContent=AR.predMs+"ms";
+}
+$("calBtn").onclick=()=>{ syncCalUI(); $("calPanel").classList.toggle("hidden"); };
+$("calCloseBtn").onclick=()=>$("calPanel").classList.add("hidden");
+$("fovRange").addEventListener("input",e=>{ AR.fov=+e.target.value; AR.fovTouched=true; syncCalUI(); saveAR(); });
+$("sensRange").addEventListener("input",e=>{ AR.sens=+e.target.value; syncCalUI(); saveAR(); });
+$("predRange").addEventListener("input",e=>{ AR.predMs=+e.target.value; syncCalUI(); saveAR(); });
+$("calibBtn").onclick=()=>{ captureRef(); AR.dragYaw=0; AR.dragPitch=0;
+  banner("已校准：当前朝向为正前方",1400); };
+syncCalUI();
 
 
 /* ---------- drone sprite + hit-feel FX (juice-v1) ---------- */
@@ -602,7 +774,8 @@ $("soloBtn").onclick=startSolo;
 function nextWave(){ solo.wave++; solo.toSpawn=3+solo.wave; solo.spawnAt=Date.now()+600;
   banner(`第 ${solo.wave} 波`,1400); updateHud(); }
 function spawnDrone(){
-  solo.drones.push({wy:CAM.yaw+(Math.random()-.5)*56,wp:CAM.pitch+(Math.random()-.5)*36,
+  const ef=effHalfFov();
+  solo.drones.push({wy:CAM.yaw+(Math.random()-.5)*2*(ef.h+5),wp:CAM.pitch+(Math.random()-.5)*2*Math.max(6,ef.v*.65),
     r:16,hp:solo.wave>=3?2:1,elite:solo.wave>=3,
     vx:(Math.random()-.5)*.05,vy:(Math.random()-.5)*.025,
     grow:.016+Math.random()*.012+solo.wave*.0015,hitFlash:0});
@@ -667,7 +840,7 @@ function soloShoot(tx,ty){
 $("overlay").style.pointerEvents="none";
 let ptrStart=null;
 document.addEventListener("pointerdown",e=>{
-  if(G.mode==="solo"&&G.playing&&!e.target.closest("button"))
+  if(G.mode==="solo"&&G.playing&&!e.target.closest("button,#calPanel"))
     ptrStart={x:e.clientX,y:e.clientY,lx:e.clientX,ly:e.clientY,t:Date.now(),moved:false};
 });
 document.addEventListener("pointermove",e=>{
@@ -677,8 +850,8 @@ document.addEventListener("pointermove",e=>{
   const stepX=e.clientX-ptrStart.lx, stepY=e.clientY-ptrStart.ly;
   if(ptrStart.moved&&!AR.gyroOn){  // drag-look fallback (grab the world)
     const ppd=pxPerDeg();
-    AR.dragYaw=wrap180(AR.dragYaw-stepX/ppd);
-    AR.dragPitch=Math.max(-60,Math.min(60,AR.dragPitch+stepY/ppd));
+    AR.dragYaw=wrap180(AR.dragYaw-stepX/ppd*AR.sens);
+    AR.dragPitch=Math.max(-60,Math.min(60,AR.dragPitch+stepY/ppd*AR.sens));
   }
   ptrStart.lx=e.clientX; ptrStart.ly=e.clientY;
 });
@@ -686,7 +859,7 @@ document.addEventListener("pointerup",e=>{
   if(!ptrStart) return;
   const tap=!ptrStart.moved&&Date.now()-ptrStart.t<400;
   ptrStart=null;
-  if(tap&&G.mode==="solo"&&G.playing&&!e.target.closest("button")){
+  if(tap&&G.mode==="solo"&&G.playing&&!e.target.closest("button,#calPanel")){
     if(G.ammo>0&&!G.reloading){ G.ammo--; soloShoot(e.clientX,e.clientY); updateHud();
       if(G.ammo===0) setTimeout(reload,350); } }
 });
@@ -714,7 +887,7 @@ function startLoop(){
         if(frozen) break;
         d.kvx=(d.kvx||0)*.86;
         d.wy+=d.vx; d.wp+=d.vy; d.r+=d.grow;
-        if(Math.abs(wrap180(d.wy-CAM.yaw))>55)d.vx*=-1;
+        if(Math.abs(wrap180(d.wy-CAM.yaw))>effHalfFov().h+14)d.vx*=-1;
         if(d.wp>40||d.wp<-40)d.vy*=-1;
         if(d.r>105){ solo.drones.splice(i,1); G.hp-=20; sHurt(); buzz(150);
           $("flash").style.opacity=1; setTimeout(()=>$("flash").style.opacity=0,200);
