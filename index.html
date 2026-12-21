@@ -5,7 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>真人CS · 两台手机在家对战</title>
 <style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;
+  /* long-press must never select button text (开火 got selected, stuck firing) */
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input{-webkit-user-select:text;user-select:text}
+button{touch-action:none}
 html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0b0f14;color:#e8f0f2;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;touch-action:none;overscroll-behavior:none}
 /* iOS Safari: playing <video> gets a native compositing layer that can paint
    above DOM unless every layer has an explicit z-index + its own stacking
@@ -53,7 +57,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 #hptext{font-size:14px;font-weight:700;text-shadow:0 1px 4px #000;margin-top:4px}
 #ammo{position:absolute;right:118px;bottom:calc(env(safe-area-inset-bottom) + 26px);font-size:26px;font-weight:800;text-shadow:0 1px 4px #000}
 #fire{position:absolute;right:18px;bottom:calc(env(safe-area-inset-bottom) + 16px);width:92px;height:92px;border-radius:50%;border:3px solid rgba(255,255,255,.6);background:rgba(255,59,48,.75);color:#fff;font-size:19px;font-weight:800;pointer-events:auto;touch-action:none}
-#fire:active{background:rgba(255,59,48,.95);transform:scale(.96)}
+#fire.firing{background:rgba(255,59,48,.95);transform:scale(.96)}
 #reloadBtn,#aimBtn,#debugBtn,#quitBtn{position:absolute;pointer-events:auto;border:1px solid rgba(255,255,255,.4);background:rgba(0,0,0,.45);color:#fff;border-radius:999px;padding:9px 16px;font-size:14px}
 #reloadBtn{right:26px;bottom:calc(env(safe-area-inset-bottom) + 122px)}
 #aimBtn{left:14px;bottom:calc(env(safe-area-inset-bottom) + 86px)}
@@ -144,6 +148,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
     <input type="range" id="predRange" min="0" max="80" step="2">
     <label style="display:flex;justify-content:space-between;align-items:center;margin:8px 0">
       <span>横屏方向反转</span><input type="checkbox" id="landFlip" style="width:22px;height:22px"></label>
+    <div class="hint" id="fpsMeter" style="margin-top:10px">帧率：-- fps · 画质：高</div>
     <div class="row"><button class="btn alt" id="calibBtn">一键校准（回正）</button><button class="btn ghost" id="calCloseBtn">关闭</button></div>
   </div>
   <div id="cross"><div class="ring"></div></div>
@@ -209,7 +214,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 <script src="assets/mqtt.min.js"></script>
 <script src="assets/drone-sprites.js"></script>
 <script type="module">
-import { PoseLandmarker, FilesetResolver } from "./assets/vision_bundle.mjs";
+let PoseLandmarker=null, FilesetResolver=null; // lazy: solo mode never loads MediaPipe
 const $ = id => document.getElementById(id);
 const COLORS = ["#ff3b30","#007aff","#34c759","#ffcc00","#af52de","#ff9500"];
 let myColor = COLORS[0];
@@ -349,7 +354,7 @@ async function playCam(){
 async function startCam(){
   if(camReady){ playCam(); return true; }
   try{
-    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment",width:{ideal:1280},height:{ideal:720}},audio:false});
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment",width:{ideal:960},height:{ideal:540}},audio:false});
     const v=prepVideo(); v.srcObject=s;
     try{ const st=s.getVideoTracks()[0].getSettings(); AR.trackW=st.width||0; AR.trackH=st.height||0; }catch(e){}
     v.addEventListener("loadedmetadata",maybeDefaultFov,{once:true});
@@ -372,6 +377,8 @@ async function loadPose(){
       const parts=[]; for(let i=0;i<8;i++){ const r=await fetch(`assets/model/part${i}.b64`); if(!r.ok) throw new Error("model part "+i); parts.push(await r.text()); }
       const bin=atob(parts.join("")); const buf=new Uint8Array(bin.length);
       for(let i=0;i<bin.length;i++) buf[i]=bin.charCodeAt(i);
+      if(!PoseLandmarker){ const m=await import("./assets/vision_bundle.mjs");
+        PoseLandmarker=m.PoseLandmarker; FilesetResolver=m.FilesetResolver; }
       const fileset=await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
       landmarker=await PoseLandmarker.createFromOptions(fileset,{
         baseOptions:{modelAssetBuffer:buf,delegate:"GPU"},
@@ -521,12 +528,16 @@ function headCircle(lm,t){
   const shoulderW=Math.hypot(ls.x-rs.x,ls.y-rs.y);
   return {x:nose.x,y:nose.y,r:Math.max(shoulderW*.42,26)};
 }
-const DPR=Math.min(devicePixelRatio||1,2);
+/* perf-v2: DPR 2 landscape canvas (1688x780) + video compositing is the
+   main fill cost on iPhone. Start 1.5, auto-scale down if fps sags. */
+const QUALITY={level:0,dprCaps:[1.5,1.25,1],partCaps:[160,110,70],names:["高","中","低"]};
+const effDPR=()=>Math.min(devicePixelRatio||1,QUALITY.dprCaps[QUALITY.level]);
 function drawOverlay(lm){
   const cv=$("overlay");
-  const w=Math.round(innerWidth*DPR), h=Math.round(innerHeight*DPR);
+  const dpr=effDPR();
+  const w=Math.round(innerWidth*dpr), h=Math.round(innerHeight*dpr);
   if(cv.width!==w||cv.height!==h){ cv.width=w; cv.height=h; }
-  const ctx=cv.getContext("2d"); ctx.setTransform(DPR,0,0,DPR,0,0);
+  const ctx=cv.getContext("2d"); ctx.setTransform(dpr,0,0,dpr,0,0);
   ctx.clearRect(0,0,innerWidth,innerHeight);
   if(G.mode==="solo") drawDrones(ctx);
   drawGun(ctx);
@@ -556,7 +567,9 @@ function dmgPop(txt,crit){ const now=performance.now();
   let d=dmgPool.find(x=>!x.isConnected);
   if(!d){ if(dmgPool.length>=6) d=dmgPool[0]; else { d=document.createElement("div"); dmgPool.push(d); } }
   d.className="dmgnum"+(crit?" crit":""); d.textContent=txt;
-  d.style.animation="none"; void d.offsetWidth; d.style.animation="";
+  if(d._anim)d._anim.cancel();
+  d._anim=d.animate([{transform:"translate(-50%,0)",opacity:1},
+    {transform:"translate(-50%,-56px)",opacity:0}],{duration:800,easing:"ease-out",fill:"forwards"});
   $("hud").appendChild(d);
   clearTimeout(d._t); d._t=setTimeout(()=>d.remove(),850); }
 function fire(){
@@ -582,20 +595,41 @@ function fire(){
 function reload(){ if(G.reloading||G.ammo===weapon.mag) return; G.reloading=true; sReload(); updateHud();
   const w=weapon; setTimeout(()=>{ if(weapon===w){G.ammo=w.mag;G.reloading=false;updateHud();} },w.reloadMs); }
 let autoTimer=null;
-$("fire").addEventListener("pointerdown",e=>{e.preventDefault();fire();
+const stopAuto=()=>{ clearInterval(autoTimer); autoTimer=null;
+  $("fire").classList.remove("firing"); };
+$("fire").addEventListener("pointerdown",e=>{ e.preventDefault();
+  try{$("fire").setPointerCapture(e.pointerId);}catch(err){}
+  if(getSelection) getSelection().removeAllRanges();
+  $("fire").classList.add("firing"); fire();
   if(weapon.auto){ clearInterval(autoTimer);
     autoTimer=setInterval(fire,weapon.rate); }});
-const stopAuto=()=>{ clearInterval(autoTimer); autoTimer=null; };
-$("fire").addEventListener("pointerup",stopAuto);
-$("fire").addEventListener("pointercancel",stopAuto);
-$("fire").addEventListener("pointerleave",stopAuto);
+["pointerup","pointercancel","pointerleave","lostpointercapture"]
+  .forEach(ev=>$("fire").addEventListener(ev,stopAuto));
+addEventListener("pointerup",stopAuto);
+addEventListener("pointercancel",stopAuto);
+addEventListener("blur",stopAuto);
+document.addEventListener("visibilitychange",()=>{ if(document.hidden) stopAuto(); });
+addEventListener("orientationchange",stopAuto);
+/* long-press guards for every button/UI surface */
+document.addEventListener("contextmenu",e=>{ if(!e.target.closest("input")) e.preventDefault(); });
+document.addEventListener("selectstart",e=>{ if(!e.target.closest("input")) e.preventDefault(); });
+document.addEventListener("dragstart",e=>e.preventDefault());
 $("reloadBtn").onclick=reload;
 $("debugBtn").onclick=()=>{G.debug=!G.debug;$("debugBtn").textContent="骨骼框："+(G.debug?"开":"关");};
 let aiming=false;
-const aimOn=e=>{e.preventDefault();aiming=true;$("cam").style.transform="scale(1.8)";};
-const aimOff=()=>{aiming=false;$("cam").style.transform="scale(1)";};
+const aimOn=e=>{e.preventDefault();
+  try{$("aimBtn").setPointerCapture(e.pointerId);}catch(err){}
+  aiming=true;$("cam").style.transform="scale(1.8)";refreshFrameGeom();};
+const aimOff=()=>{ if(!aiming)return; aiming=false;
+  $("cam").style.transform="scale(1)"; refreshFrameGeom(); };
 $("aimBtn").addEventListener("pointerdown",aimOn);
+["pointerup","pointercancel","pointerleave","lostpointercapture"]
+  .forEach(ev=>$("aimBtn").addEventListener(ev,aimOff));
 addEventListener("pointerup",aimOff);
+addEventListener("pointercancel",aimOff);
+addEventListener("blur",aimOff);
+document.addEventListener("visibilitychange",()=>{ if(document.hidden) aimOff(); });
+addEventListener("orientationchange",aimOff);
 
 
 /* ---------- gyro-anchor-v2: quaternion AR projection ----------
@@ -781,10 +815,15 @@ function updateCamera(){  // each rAF; latest sample + latency prediction
        pitch:Math.asin(Math.max(-1,Math.min(1,fwd[1])))*R2D};
   return CAM;
 }
+let frameFocal=0, frameHalfFov=null;  // computed once per tick, not per drone
+function refreshFrameGeom(){ frameFocal=focalPx();
+  frameHalfFov={h:Math.atan((innerWidth/2)/frameFocal)*R2D,
+                v:Math.atan((innerHeight/2)/frameFocal)*R2D}; }
 function project(wy,wp){  // world yaw/pitch deg -> screen px
   if(!AR.qRefToCam) updateCamera();
+  if(!frameFocal) refreshFrameGeom();
   const dCam=qRotate(AR.qRefToCam,dirFromYawPitch(wy,wp));
-  return projectDir(dCam,focalPx(),innerWidth,innerHeight);
+  return projectDir(dCam,frameFocal,innerWidth,innerHeight);
 }
 function drawEdgeArrow(ctx,x,y){
   const m=34, cx=Math.max(m,Math.min(innerWidth-m,x)), cy=Math.max(m+40,Math.min(innerHeight-m-90,y));
@@ -893,12 +932,12 @@ function whiteSilhouette(img){ const c=document.createElement("canvas"); c.width
   const x=c.getContext("2d"); x.drawImage(img,0,0); x.globalCompositeOperation="source-in"; x.fillStyle="#ffffff"; x.fillRect(0,0,c.width,c.height); return c; }
 [[window.DRONE_PNG,v=>droneSprite=v,true],[window.DRONE_ELITE_PNG,v=>droneElite=v,false]].forEach(([src,set,isMain])=>{
   if(!src)return; const img=new Image(); img.onload=()=>{ set(img); if(isMain){ droneFlash=whiteSilhouette(img); dronePNG=true; } }; img.src=src; });
-const FX={parts:[],tracers:[],rings:[],fireballs:[],debris:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0,partCap:240,hitmarkUntil:0};
+const FX={parts:[],tracers:[],rings:[],fireballs:[],debris:[],shake:0,hitstopUntil:0,combo:0,comboUntil:0,muzzle:0,partCap:160,hitmarkUntil:0};
 function burst(x,y,n,colors,spd,life,size,grav=0){
   for(let i=0;i<n;i++){ const a=Math.random()*6.283,v=spd*(.3+Math.random());
     FX.parts.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-40,life:life*(.5+Math.random()),
       max:life,c:colors[i%colors.length],s:size*(.5+Math.random()),g:grav}); }
-  const cap=FX.partCap||240; if(FX.parts.length>cap) FX.parts.splice(0,FX.parts.length-cap);
+  const cap=FX.partCap||160; if(FX.parts.length>cap) FX.parts.splice(0,FX.parts.length-cap);
 }
 function noiseBurst(dur,freq,vol,type="lowpass"){
   try{ if(liveVoices>24) return; const ac=audio();
@@ -919,6 +958,13 @@ let lastPingSnd=0;
 const sPing=()=>{ const now=performance.now(); if(now-lastPingSnd<95) return;
   lastPingSnd=now; tone(2300,1700,.07,"square",.12); noiseBurst(.05,6000,.15,"highpass"); };
 const sExplode=()=>{ noiseBurst(.55,420,.8); tone(110,28,.5,"sine",.6); };
+const glowSprite=(()=>{ const c=document.createElement("canvas"); c.width=c.height=128;
+  const x=c.getContext("2d"); const g=x.createRadialGradient(64,64,2,64,64,64);
+  g.addColorStop(0,"rgba(255,246,220,1)"); g.addColorStop(.35,"rgba(255,170,60,.85)");
+  g.addColorStop(.7,"rgba(255,80,30,.5)"); g.addColorStop(1,"rgba(180,40,10,0)");
+  x.fillStyle=g; x.fillRect(0,0,128,128); return c; })();
+function drawGlow(ctx,x,y,r,alpha){ ctx.globalAlpha=Math.max(0,Math.min(1,alpha));
+  ctx.drawImage(glowSprite,x-r,y-r,r*2,r*2); ctx.globalAlpha=1; }
 function drawFX(ctx,dt){
   const now=Date.now();
   if(FX.hitmarkUntil&&now>FX.hitmarkUntil){ FX.hitmarkUntil=0; $("hitmark").style.opacity=0; }
@@ -930,11 +976,7 @@ function drawFX(ctx,dt){
     ctx.strokeStyle=`rgba(255,255,255,${.9*k})`; ctx.lineWidth=1;
     ctx.beginPath(); ctx.moveTo(t.x0,t.y0); ctx.lineTo(t.x1,t.y1); ctx.stroke(); }
   // muzzle flash
-  if(now-FX.muzzle<70){ const mx=innerWidth/2,my=innerHeight-70,ms=FX.muzzleSize||54;
-    const mg=ctx.createRadialGradient(mx,my,2,mx,my,ms);
-    mg.addColorStop(0,"rgba(255,255,230,.95)"); mg.addColorStop(.4,"rgba(255,180,60,.7)");
-    mg.addColorStop(1,"rgba(255,120,30,0)");
-    ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,ms,0,7); ctx.fill(); }
+  if(now-FX.muzzle<70) drawGlow(ctx,innerWidth/2,innerHeight-70,FX.muzzleSize||54,.95);
   // shockwave rings
   FX.rings=FX.rings.filter(r=>now-r.at<380);
   for(const r of FX.rings){ const k=(now-r.at)/380;
@@ -942,13 +984,8 @@ function drawFX(ctx,dt){
     ctx.beginPath(); ctx.arc(r.x,r.y,14+k*r.max,0,7); ctx.stroke(); }
   // fireballs (concept-art explosion core)
   FX.fireballs=FX.fireballs.filter(f=>now-f.at<420);
-  for(const f of FX.fireballs){ const k=(now-f.at)/420, r=f.max*(0.25+0.75*k);
-    const fg=ctx.createRadialGradient(f.x,f.y,2,f.x,f.y,r);
-    fg.addColorStop(0,`rgba(255,246,220,${.95*(1-k)})`);
-    fg.addColorStop(.35,`rgba(255,170,60,${.85*(1-k)})`);
-    fg.addColorStop(.7,`rgba(255,80,30,${.55*(1-k)})`);
-    fg.addColorStop(1,"rgba(180,40,10,0)");
-    ctx.fillStyle=fg; ctx.beginPath(); ctx.arc(f.x,f.y,r,0,7); ctx.fill(); }
+  for(const f of FX.fireballs){ const k=(now-f.at)/420;
+    drawGlow(ctx,f.x,f.y,f.max*(0.25+0.75*k),.95*(1-k)); }
   // tumbling debris chunks
   FX.debris=FX.debris.filter(p=>(p.life-=dt)>0);
   for(const p of FX.debris){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=780*dt; p.rot+=p.vr*dt;
@@ -956,17 +993,18 @@ function drawFX(ctx,dt){
     ctx.globalAlpha=Math.max(0,Math.min(1,p.life/.35)); ctx.fillStyle=p.c;
     ctx.fillRect(-p.s/2,-p.s/4,p.s,p.s/2); ctx.restore(); }
   ctx.globalAlpha=1;
-  // particles
-  FX.parts=FX.parts.filter(p=>(p.life-=dt)>0);
+  // particles: in-place compaction + fillRect (arc paths cost more on iOS)
+  { let w=0; for(let i=0;i<FX.parts.length;i++){ const p=FX.parts[i];
+      if((p.life-=dt)>0) FX.parts[w++]=p; } FX.parts.length=w; }
   for(const p of FX.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=p.g*dt;
     ctx.globalAlpha=Math.max(0,p.life/p.max); ctx.fillStyle=p.c;
-    ctx.beginPath(); ctx.arc(p.x,p.y,p.s,0,7); ctx.fill(); }
+    ctx.fillRect(p.x-p.s,p.y-p.s,p.s*2,p.s*2); }
   ctx.globalAlpha=1;
   // combo
   if(FX.combo>=2&&now<FX.comboUntil){
     ctx.font="800 30px sans-serif"; ctx.textAlign="center";
-    ctx.fillStyle="#ffd166"; ctx.shadowColor="#000"; ctx.shadowBlur=8;
-    ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2,110); ctx.shadowBlur=0; }
+    ctx.fillStyle="rgba(0,0,0,.6)"; ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2+2,112);
+    ctx.fillStyle="#ffd166"; ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2,110); }
 }
 
 /* weapon viewmodel silhouette, bottom center-right, kickback on fire */
@@ -975,7 +1013,9 @@ function drawGun(ctx){
   gunKick*=.78; if(gunKick<.1)gunKick=0;
   bloom*=.90; if(bloom<.2)bloom=0;
   const ring=drawGun._ring||(drawGun._ring=document.querySelector("#cross .ring"));
-  if(ring) ring.style.inset=(14-bloom*.45)+"px";  // crosshair spread bloom
+  if(ring){ const sc=1+bloom*.035;  // transform only, no layout; skip if ~unchanged
+    if(Math.abs(sc-(drawGun._ringSc||1))>.01){ drawGun._ringSc=sc;
+      ring.style.transform=`scale(${sc})`; } }
   const cx=innerWidth*.58, by=innerHeight+6+gunKick*1.4, k=gunKick;
   ctx.save(); ctx.translate(cx,by); ctx.rotate(-.06-k*.004);
   ctx.fillStyle="rgba(16,20,25,.92)"; ctx.strokeStyle="rgba(255,255,255,.28)"; ctx.lineWidth=1.6;
@@ -1057,10 +1097,7 @@ function drawDrones(ctx){
         const a=now/22+i*1.7;
         ctx.beginPath(); ctx.ellipse(sx*size*.344,sy*size*.227,size*.165,size*.05,0,a,a+2.1); ctx.stroke(); });
     }
-    if(damaged){ const pulse=.22+.14*Math.sin(now/110);  // hot damaged core glow
-      const gg=ctx.createRadialGradient(0,0,2,0,0,size*.42);
-      gg.addColorStop(0,`rgba(255,70,40,${pulse})`); gg.addColorStop(1,"rgba(255,70,40,0)");
-      ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(0,0,size*.42,0,7); ctx.fill(); }
+    if(damaged) drawGlow(ctx,0,0,size*.42,.30+.16*Math.sin(now/110));
     ctx.restore();
     // segmented HP pips: one segment per 15 HP, stays visible until death
     { const segs=Math.ceil(d.maxHp/15),segW=20,gap=4,total=segs*segW+(segs-1)*gap;
@@ -1111,7 +1148,10 @@ function soloShoot(tx,ty){
     FX.rings.push({x:bp.x,y:bp.y,at:now,max:best.r*4.6});
     FX.rings.push({x:bp.x,y:bp.y,at:now+70,max:best.r*3.2});
     if(FX.debris.length>60)FX.debris.splice(0,FX.debris.length-60);
-    FX.shake=17; FX.hitstopUntil=Math.max(FX.hitstopUntil,now+80); sExplode(); buzz([80,40,110]);
+    FX.shake=17;
+    if(now-(FX.lastHitstop||0)>450){ FX.lastHitstop=now;
+      FX.hitstopUntil=Math.max(FX.hitstopUntil,now+(weapon.id==="mg"?25:55)); }
+    sExplode(); buzz([80,40,110]);
   }
   updateHud();
 }
@@ -1150,15 +1190,23 @@ let pauseLastT=0;
 function startLoop(){
   cancelAnimationFrame(rafId);
   pauseLastT=0;
-  let lastTickT=performance.now(), slowFrames=0;
+  let lastTickT=performance.now(), fpsEMA=60, qualTimer=0, fpsUiTimer=0;
   const tick=()=>{
     if(!G.playing) return;
     { const nowT=performance.now(), frameMs=nowT-lastTickT; lastTickT=nowT;
-      // watchdog: sustained slow frames -> shed particles / lower cap
-      if(frameMs>42){ if(++slowFrames>=4){ FX.partCap=110;
-        if(FX.parts.length>110) FX.parts.splice(0,FX.parts.length-110);
-        FX.tracers.length=Math.min(FX.tracers.length,6); } }
-      else if(frameMs<24&&slowFrames>0){ if(--slowFrames===0) FX.partCap=240; } }
+      if(frameMs>0&&frameMs<250) fpsEMA+=(1000/frameMs-fpsEMA)*.05;
+      // auto quality: sustained <30fps -> step down DPR/particles;
+      // sustained >55fps -> step back up (checked every ~2s)
+      if(nowT-qualTimer>2000){ qualTimer=nowT;
+        if(fpsEMA<30&&QUALITY.level<2){ QUALITY.level++;
+          FX.partCap=QUALITY.partCaps[QUALITY.level];
+          if(FX.parts.length>FX.partCap) FX.parts.splice(0,FX.parts.length-FX.partCap); }
+        else if(fpsEMA>55&&QUALITY.level>0){ QUALITY.level--;
+          FX.partCap=QUALITY.partCaps[QUALITY.level]; } }
+      if(nowT-fpsUiTimer>500){ fpsUiTimer=nowT;
+        const el=$("fpsMeter");
+        if(el&&!$("calPanel").classList.contains("hidden"))
+          el.textContent=`帧率：${Math.round(fpsEMA)} fps · 画质：${QUALITY.names[QUALITY.level]}（自动）`; } }
     if(isPortrait||weaponMenuOpen){  // pause in portrait / weapon menu; shift deadlines
       const now=Date.now();
       if(pauseLastT){ const d=now-pauseLastT;
@@ -1168,14 +1216,15 @@ function startLoop(){
       rafId=requestAnimationFrame(tick); return;
     }
     pauseLastT=0;
+    refreshFrameGeom();
     if(G.mode==="duo"){
       CAM=updateCamera();
       const lm=detectPose(); drawOverlay(lm);
-      const locked=lm&&checkHitCache(lm);
-      $("cross").classList.toggle("lock",!!locked);
-      $("poseHint").classList.toggle("hidden",!!lm);
+      const locked=!!(lm&&checkHitCache(lm));
+      if(locked!==tick._lock){ tick._lock=locked; $("cross").classList.toggle("lock",locked); }
+      if(!!lm!==tick._lm){ tick._lm=!!lm; $("poseHint").classList.toggle("hidden",!!lm); }
       const left=Math.max(0,G.endsAt-Date.now());
-      $("timerPill").textContent=`${Math.floor(left/60000)}:${String(Math.floor(left/1000)%60).padStart(2,"0")}`;
+      setHud("timerPill",`${Math.floor(left/60000)}:${String(Math.floor(left/1000)%60).padStart(2,"0")}`,"text");
       if(left<=0){ endMatch(); return; }
     }else{
       CAM=updateCamera();
@@ -1186,7 +1235,7 @@ function startLoop(){
         if(frozen) break;
         d.kvx=(d.kvx||0)*.86;
         d.wy+=d.vx; d.wp+=d.vy; d.r+=d.grow;
-        if(Math.abs(wrap180(d.wy-CAM.yaw))>effHalfFov().h+14)d.vx*=-1;
+        if(Math.abs(wrap180(d.wy-CAM.yaw))>(frameHalfFov?frameHalfFov.h:36)+14)d.vx*=-1;
         if(d.wp>40||d.wp<-40)d.vy*=-1;
         if(d.r>105){ solo.drones.splice(i,1); G.hp-=20; sHurt(); buzz(150);
           $("flash").style.opacity=1; setTimeout(()=>$("flash").style.opacity=0,200);
@@ -1194,9 +1243,10 @@ function startLoop(){
           if(G.hp<=0){ endMatch(); return; } }
       }
       drawOverlay(null);
-      $("cross").classList.toggle("lock",solo.drones.some(d=>{const p=project(d.wy,d.wp);
-        return p.on&&Math.hypot(p.x-innerWidth/2,p.y-innerHeight/2)<d.r*1.25;}));
-      $("timerPill").textContent="无人机 "+(solo.drones.length+solo.toSpawn);
+      const locked=solo.drones.some(d=>{const p=project(d.wy,d.wp);
+        return p.on&&Math.hypot(p.x-innerWidth/2,p.y-innerHeight/2)<d.r*1.25;});
+      if(locked!==tick._lock){ tick._lock=locked; $("cross").classList.toggle("lock",locked); }
+      setHud("timerPill","无人机 "+(solo.drones.length+solo.toSpawn),"text");
       if(solo.toSpawn===0&&solo.drones.length===0) nextWave();
     }
     rafId=requestAnimationFrame(tick);
