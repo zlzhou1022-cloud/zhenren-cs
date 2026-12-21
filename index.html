@@ -1025,7 +1025,7 @@ function drawFX(ctx,dt){
 const gunImgs={};
 if(window.GUN_SPRITES) for(const k in window.GUN_SPRITES){
   const img=new Image(); img.src=window.GUN_SPRITES[k]; gunImgs[k]=img; }
-const GUN_TIP={pistol:[.30,.06],rifle:[.05,.04],mg:[.28,.08]};
+const GUN_TIP={pistol:[.30,.06],rifle:[.05,.04],mg:[.04,.05]}; /* mg sprites regenerated 2026-12-21: connected left arm */
 function gunRect(){ const w=Math.min(560,innerWidth*.64);
   const img=gunImgs[weapon.id+"_idle"];
   const h=img&&img.naturalWidth?w*img.naturalHeight/img.naturalWidth:w*.65;
