@@ -213,6 +213,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 
 <script src="assets/mqtt.min.js"></script>
 <script src="assets/drone-sprites.js"></script>
+<script src="assets/gun-sprites.js"></script>
 <script type="module">
 let PoseLandmarker=null, FilesetResolver=null; // lazy: solo mode never loads MediaPipe
 const $ = id => document.getElementById(id);
@@ -578,7 +579,7 @@ function fire(){
   if(G.reloading) return;
   if(G.ammo<=0){ sEmpty(); reload(); return; }
   G.ammo--; bloom=Math.min(30,bloom+weapon.spread*.55); gunKick=Math.min(16,gunKick+weapon.recoil*1.6);
-  if(G.mode!=="solo"){ sWeapon(); FX.muzzle=now; FX.muzzleSize=weapon.muzzle; FX.shake=Math.max(FX.shake,weapon.recoil); }
+  if(G.mode!=="solo"){ sWeapon(); FX.muzzle=now; FX.muzzleSize=weapon.muzzle; FX.muzzlePos=gunTip(); ejectShell(); FX.shake=Math.max(FX.shake,weapon.recoil); }
   if(weapon.id!=="mg"||now-(fire._buzz||0)>140){ fire._buzz=now; buzz(weapon.id==="mg"?18:30); } updateHud();
   if(G.mode==="solo"){ soloShoot(); }
   else{
@@ -592,7 +593,8 @@ function fire(){
   }
   if(G.ammo===0) setTimeout(reload,350);
 }
-function reload(){ if(G.reloading||G.ammo===weapon.mag) return; G.reloading=true; sReload(); updateHud();
+function reload(){ if(G.reloading||G.ammo===weapon.mag) return; G.reloading=true;
+  G.reloadStart=Date.now(); G.reloadDur=weapon.reloadMs; sReload(); updateHud();
   const w=weapon; setTimeout(()=>{ if(weapon===w){G.ammo=w.mag;G.reloading=false;updateHud();} },w.reloadMs); }
 let autoTimer=null;
 const stopAuto=()=>{ clearInterval(autoTimer); autoTimer=null;
@@ -976,7 +978,16 @@ function drawFX(ctx,dt){
     ctx.strokeStyle=`rgba(255,255,255,${.9*k})`; ctx.lineWidth=1;
     ctx.beginPath(); ctx.moveTo(t.x0,t.y0); ctx.lineTo(t.x1,t.y1); ctx.stroke(); }
   // muzzle flash
-  if(now-FX.muzzle<70) drawGlow(ctx,innerWidth/2,innerHeight-70,FX.muzzleSize||54,.95);
+  if(now-FX.muzzle<70){ const mp=FX.muzzlePos||{x:innerWidth/2,y:innerHeight-70};
+    drawGlow(ctx,mp.x,mp.y,FX.muzzleSize||54,.95); }
+  // ejected brass shells
+  if(FX.shells&&FX.shells.length){ let w=0;
+    for(let i=0;i<FX.shells.length;i++){ const sh=FX.shells[i];
+      if((sh.life-=dt)>0) FX.shells[w++]=sh; } FX.shells.length=w;
+    ctx.fillStyle="#e8b23a";
+    for(const sh of FX.shells){ sh.x+=sh.vx*dt; sh.y+=sh.vy*dt; sh.vy+=900*dt; sh.rot+=sh.vr*dt;
+      ctx.save(); ctx.translate(sh.x,sh.y); ctx.rotate(sh.rot);
+      ctx.fillRect(-4,-1.6,8,3.2); ctx.restore(); } }
   // shockwave rings
   FX.rings=FX.rings.filter(r=>now-r.at<380);
   for(const r of FX.rings){ const k=(now-r.at)/380;
@@ -1007,6 +1018,47 @@ function drawFX(ctx,dt){
     ctx.fillStyle="#ffd166"; ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2,110); }
 }
 
+/* gun viewmodel sprites (greenscreen-keyed, hands included) + animations:
+   firing = recoil kick/tilt + muzzle flash at tip + shell eject;
+   reload = idle dip -> reload pose (mag insert motion) -> idle rise,
+   timeline synced to weapon.reloadMs. Silhouette below is load fallback. */
+const gunImgs={};
+if(window.GUN_SPRITES) for(const k in window.GUN_SPRITES){
+  const img=new Image(); img.src=window.GUN_SPRITES[k]; gunImgs[k]=img; }
+const GUN_TIP={pistol:[.30,.06],rifle:[.05,.04],mg:[.28,.08]};
+function gunRect(){ const w=Math.min(560,innerWidth*.64);
+  const img=gunImgs[weapon.id+"_idle"];
+  const h=img&&img.naturalWidth?w*img.naturalHeight/img.naturalWidth:w*.65;
+  return {x:innerWidth-w+46,y:innerHeight-h+34,w,h}; }
+function gunTip(){ const r=gunRect(),t=GUN_TIP[weapon.id]||[.2,.1];
+  return {x:r.x+r.w*t[0],y:r.y+r.h*t[1]}; }
+function ejectShell(){ FX.shells=FX.shells||[];
+  if(FX.shells.length>14) return;
+  const r=gunRect();
+  FX.shells.push({x:r.x+r.w*.55,y:r.y+r.h*.30,
+    vx:120+Math.random()*90,vy:-190-Math.random()*70,
+    rot:Math.random()*6,vr:(Math.random()-.5)*24,life:.75}); }
+function drawGunSprite(ctx){
+  const idle=gunImgs[weapon.id+"_idle"], rel=gunImgs[weapon.id+"_reload"];
+  if(!idle||!idle.complete||!idle.naturalWidth) return false;
+  const now=Date.now(), r=gunRect();
+  const sway=Math.sin(now/620)*3, bob=Math.cos(now/840)*2.4;
+  let dx=sway+gunKick*.9, dy=bob+gunKick*1.5, rot=-gunKick*.006, img=idle, alpha=1;
+  if(G.reloading&&rel&&rel.complete&&rel.naturalWidth&&G.reloadStart){
+    const t=Math.min(1,(now-G.reloadStart)/(G.reloadDur||weapon.reloadMs));
+    const ease=x=>x*x*(3-2*x);
+    if(t<.18){ const k=ease(t/.18); dy+=26*k; rot+=.10*k; }            // dip + tilt
+    else if(t<.78){ img=rel; const k=(t-.18)/.60;                       // mag insert
+      dy+=26-14*Math.sin(Math.min(1,k*1.15)*Math.PI); rot+=.10-.04*k;
+      dx+=-8*Math.sin(k*Math.PI); }
+    else { const k=ease((t-.78)/.22); dy+=26*(1-k); rot+=.06*(1-k); } // rise back
+  }
+  ctx.save(); ctx.globalAlpha=alpha;
+  ctx.translate(r.x+r.w/2+dx,r.y+r.h+dy); ctx.rotate(rot);
+  const ih=r.w*img.naturalHeight/img.naturalWidth;
+  ctx.drawImage(img,-r.w/2,-ih,r.w,ih);
+  ctx.restore(); return true;
+}
 /* weapon viewmodel silhouette, bottom center-right, kickback on fire */
 function drawGun(ctx){
   if(!G.playing) return;
@@ -1016,6 +1068,7 @@ function drawGun(ctx){
   if(ring){ const sc=1+bloom*.035;  // transform only, no layout; skip if ~unchanged
     if(Math.abs(sc-(drawGun._ringSc||1))>.01){ drawGun._ringSc=sc;
       ring.style.transform=`scale(${sc})`; } }
+  if(drawGunSprite(ctx)) return;
   const cx=innerWidth*.58, by=innerHeight+6+gunKick*1.4, k=gunKick;
   ctx.save(); ctx.translate(cx,by); ctx.rotate(-.06-k*.004);
   ctx.fillStyle="rgba(16,20,25,.92)"; ctx.strokeStyle="rgba(255,255,255,.28)"; ctx.lineWidth=1.6;
@@ -1116,7 +1169,7 @@ function soloShoot(tx,ty){
   const now=Date.now(), sp=weapon.spread+bloom;
   const cx=(tx??innerWidth/2)+(Math.random()+Math.random()-1)*sp,
         cy=(ty??innerHeight/2)+(Math.random()+Math.random()-1)*sp;
-  FX.muzzle=now; FX.muzzleSize=weapon.muzzle; sWeapon();
+  FX.muzzle=now; FX.muzzleSize=weapon.muzzle; FX.muzzlePos=gunTip(); ejectShell(); sWeapon();
   FX.shake=Math.max(FX.shake,weapon.recoil);
   let best=null,bd=1e9,bp=null;
   for(const d of solo.drones){ const p=project(d.wy,d.wp);
