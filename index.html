@@ -81,6 +81,18 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
 @keyframes rotatePhone{0%,25%{transform:rotate(0)}55%,85%{transform:rotate(-90deg)}100%{transform:rotate(-90deg)}}
 #rotatePrompt h2{margin:0;font-size:26px;letter-spacing:2px}
 #rotatePrompt p{margin:0;color:#9fb4bd;font-size:15px;line-height:1.6}
+/* weapons-v1 */
+#weaponBtn{position:absolute;left:calc(env(safe-area-inset-left) + 14px);bottom:calc(env(safe-area-inset-bottom) + 118px);pointer-events:auto;border:1px solid rgba(255,255,255,.4);background:rgba(0,0,0,.45);color:#fff;border-radius:999px;padding:9px 16px;font-size:14px}
+.wcards{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;width:min(96vw,760px)}
+.wcard{flex:1 1 200px;max-width:240px;background:rgba(255,255,255,.06);border:2px solid rgba(255,255,255,.14);border-radius:16px;padding:14px;cursor:pointer;text-align:left}
+.wcard.sel{border-color:#ff5a3c;background:rgba(255,90,60,.14)}
+.wcard h3{margin:0 0 2px;font-size:19px}
+.wcard .wdesc{font-size:12px;color:#9fb4bd;line-height:1.5;min-height:36px}
+.wcard .wicon{font-size:34px;line-height:1.2}
+.stat{display:flex;align-items:center;gap:8px;font-size:12px;color:#9fb4bd;margin-top:7px}
+.stat b{width:32px;font-weight:500}
+.stat .bar{flex:1;height:7px;background:rgba(255,255,255,.14);border-radius:4px;overflow:hidden}
+.stat .bar i{display:block;height:100%;background:#ffd166;border-radius:4px}
 @media (orientation:portrait){#rotatePrompt{display:flex}}
 @media (orientation:landscape){
   .screen{padding:10px 18px;overflow-y:auto;justify-content:flex-start}
@@ -138,6 +150,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
   <div id="poseHint" class="hidden">未识别到对手，靠近一点/光线亮一点</div>
   <div id="hpwrap"><div id="hpbar"><div id="hpfill"></div></div><div id="hptext">HP 100</div></div>
   <button id="aimBtn">按住瞄准</button>
+  <button id="weaponBtn">🔫 手枪</button>
   <div id="ammo">12 / ∞</div>
   <button id="reloadBtn">换弹</button>
   <button id="fire">开火</button>
@@ -156,6 +169,7 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
     <input id="codeInput" class="code" maxlength="4" placeholder="ABCD" autocapitalize="characters">
     <button class="btn alt" id="joinBtn">加入房间</button>
     <button class="btn ghost" id="soloBtn">单人打无人机</button>
+    <button class="btn ghost" id="weaponPickBtn">🔫 选择武器（当前：<span id="curWeaponName">手枪</span>）</button>
     <div id="status"></div>
   </div>
   <div class="sub" style="margin-top:16px;font-size:12px">需要允许摄像头权限 · 建议光线充足、两人相距 2–5 米<br>爆头双倍伤害 · 每局 3 分钟</div>
@@ -169,6 +183,15 @@ input.code{text-transform:uppercase;letter-spacing:6px;text-align:center;font-si
     <button class="btn" id="startBtn" disabled>开始对战</button>
     <button class="btn ghost" id="leaveBtn">离开房间</button>
     <div id="lobbyStatus"></div>
+  </div>
+</div>
+
+<div id="weapons" class="screen hidden" style="z-index:60">
+  <h1>🔫 选择武器</h1>
+  <div class="sub">点卡片切换，游戏中也能换</div>
+  <div class="wcards" id="weaponCards"></div>
+  <div class="card" style="margin-top:14px;width:min(94vw,420px)">
+    <button class="btn" id="weaponCloseBtn">就用它</button>
   </div>
 </div>
 
@@ -242,6 +265,51 @@ const sBoom=()=>tone(300,40,.4,"sawtooth",.25);
 const sEmpty=()=>tone(1400,1400,.04,"square",.08);
 const buzz=ms=>{try{navigator.vibrate&&navigator.vibrate(ms);}catch(e){}};
 
+/* ---------- weapons-v1 ---------- */
+const WEAPONS={
+  pistol:{id:"pistol",name:"手枪",icon:"🔫",desc:"半自动，均衡可靠，点射精准",
+    rate:240,dmg:15,mag:12,reloadMs:1400,auto:false,spread:4,recoil:3,
+    muzzle:44,snd:[3200,.5,150],stats:[3,5,3],duoMul:1},
+  rifle:{id:"rifle",name:"步枪",icon:"🎯",desc:"全自动连发，威力大，后坐力明显",
+    rate:115,dmg:22,mag:30,reloadMs:2000,auto:true,spread:11,recoil:6,
+    muzzle:60,snd:[2200,.55,110],stats:[6,8,6],duoMul:1.4},
+  mg:{id:"mg",name:"机枪",icon:"💥",desc:"射速极快、弹匣巨大，散布大，靠火力覆盖",
+    rate:55,dmg:8,mag:100,reloadMs:3200,auto:true,spread:24,recoil:8,
+    muzzle:72,snd:[2600,.4,90],stats:[10,3,10],duoMul:.55},
+};
+let weapon=WEAPONS.pistol, weaponMenuOpen=false, bloom=0, gunKick=0;
+try{ const w=localStorage.getItem("zhenren-cs-weapon");
+  if(w&&WEAPONS[w]) weapon=WEAPONS[w]; }catch(e){}
+function selectWeapon(id){
+  weapon=WEAPONS[id]; G.ammo=weapon.mag; G.reloading=false; bloom=0;
+  try{ localStorage.setItem("zhenren-cs-weapon",id); }catch(e){}
+  $("weaponBtn").textContent=weapon.icon+" "+weapon.name;
+  $("curWeaponName").textContent=weapon.name;
+  document.querySelectorAll(".wcard").forEach(c=>
+    c.classList.toggle("sel",c.dataset.wid===id));
+  updateHud();
+}
+function buildWeaponCards(){
+  const wrap=$("weaponCards"); wrap.innerHTML="";
+  Object.values(WEAPONS).forEach(w=>{
+    const d=document.createElement("div"); d.className="wcard"; d.dataset.wid=w.id;
+    const bars=["射速","威力","弹匣"].map((label,i)=>
+      `<div class="stat"><b>${label}</b><span class="bar"><i style="width:${w.stats[i]*10}%"></i></span></div>`).join("");
+    d.innerHTML=`<div class="wicon">${w.icon}</div><h3>${w.name}</h3>
+      <div class="wdesc">${w.desc}<br>伤害 ${w.dmg} · 弹匣 ${w.mag} 发${w.auto?" · 全自动":" · 半自动"}</div>${bars}`;
+    d.onclick=()=>{ audio(); selectWeapon(w.id); tone(700,1000,.07,"sine",.12); };
+    wrap.appendChild(d);
+  });
+}
+function openWeapons(){ buildWeaponCards(); selectWeapon(weapon.id);
+  weaponMenuOpen=true; $("weapons").classList.remove("hidden"); }
+function closeWeapons(){ weaponMenuOpen=false; $("weapons").classList.add("hidden"); }
+$("weaponPickBtn").onclick=openWeapons;
+$("weaponBtn").onclick=openWeapons;
+$("weaponCloseBtn").onclick=closeWeapons;
+const sWeapon=()=>{ const [f,v,base]=weapon.snd;
+  noiseBurst(.11,f,v); tone(base,base*.32,.1,"triangle",.38); };
+
 /* ---------- camera ---------- */
 let camReady=false;
 function prepVideo(){
@@ -314,6 +382,7 @@ function updateHud(){
   $("ammo").textContent=(G.reloading?"换弹中…":G.ammo+" / ∞");
   $("scorePill").textContent=G.mode==="solo"?`得分 ${solo.score} · 第 ${solo.wave} 波`:`我 ${G.kills} : ${G.oppKills} ${G.oppName}`;
 }
+selectWeapon(weapon.id);  // sync labels with saved weapon
 
 /* ---------- MQTT ---------- */
 function connectMqtt(room){
@@ -342,7 +411,7 @@ function onMsg(m){
     banner(`被击中 -${m.dmg}${m.crit?" 爆头！":""}`,900);
     if(G.hp<=0){ G.hp=0; G.dead=true; G.deaths++; send({t:"death",name:myName()});
       banner("你被击倒了！3 秒后复活",2600); buzz([100,60,100]);
-      setTimeout(()=>{G.hp=100;G.dead=false;G.ammo=12;G.invulnUntil=Date.now()+2000;updateHud();banner("已复活（2 秒无敌）",1200);},3000);
+      setTimeout(()=>{G.hp=100;G.dead=false;G.ammo=weapon.mag;G.invulnUntil=Date.now()+2000;updateHud();banner("已复活（2 秒无敌）",1200);},3000);
     }
     updateHud();
   }
@@ -385,7 +454,7 @@ $("startBtn").onclick=()=>{ tryLandscapeLock(); const endsAt=Date.now()+180000; 
 
 function beginMatch(endsAt){
   captureRef(); AR.dragYaw=0; AR.dragPitch=0;
-  G.playing=true;G.hp=100;G.ammo=12;G.dead=false;G.kills=0;G.oppKills=0;G.endsAt=endsAt;G.invulnUntil=Date.now()+1500;
+  G.playing=true;G.hp=100;G.ammo=weapon.mag;G.dead=false;G.kills=0;G.oppKills=0;G.endsAt=endsAt;G.invulnUntil=Date.now()+1500;
   show(null); $("hud").classList.remove("hidden"); $("poseHint").classList.remove("hidden");
   updateHud(); banner("对战开始！",1500); startLoop();
 }
@@ -442,6 +511,7 @@ function drawOverlay(lm){
   const ctx=cv.getContext("2d"); ctx.setTransform(DPR,0,0,DPR,0,0);
   ctx.clearRect(0,0,innerWidth,innerHeight);
   if(G.mode==="solo") drawDrones(ctx);
+  drawGun(ctx);
   if(!lm||!G.debug) return;
   const t=coverTransform(), box=torsoBox(lm,t), head=headCircle(lm,t);
   ctx.strokeStyle="rgba(255,209,102,.85)"; ctx.lineWidth=2;
@@ -465,15 +535,18 @@ function checkHit(){
 function dmgPop(txt,crit){ const d=document.createElement("div"); d.className="dmgnum"+(crit?" crit":"");
   d.textContent=txt; $("hud").appendChild(d); setTimeout(()=>d.remove(),850); }
 function fire(){
-  if(!G.playing||G.dead||isPortrait) return;
-  const now=Date.now(); if(now-G.lastShot<240) return; G.lastShot=now;
+  if(!G.playing||G.dead||isPortrait||weaponMenuOpen) return;
+  const now=Date.now(); if(now-G.lastShot<weapon.rate) return; G.lastShot=now;
   if(G.reloading) return;
   if(G.ammo<=0){ sEmpty(); reload(); return; }
-  G.ammo--; if(G.mode!=="solo")sShoot(); buzz(30); updateHud();
+  G.ammo--; bloom=Math.min(30,bloom+weapon.spread*.55); gunKick=Math.min(16,gunKick+weapon.recoil*1.6);
+  if(G.mode!=="solo"){ sWeapon(); FX.muzzle=now; FX.muzzleSize=weapon.muzzle; FX.shake=Math.max(FX.shake,weapon.recoil); }
+  buzz(weapon.id==="mg"?18:30); updateHud();
   if(G.mode==="solo"){ soloShoot(); }
   else{
     const hit=checkHit();
-    if(hit){ sHit(hit.crit); dmgPop("-"+hit.dmg+(hit.crit?" 爆头":""),hit.crit);
+    if(hit){ hit.dmg=Math.max(1,Math.round(hit.dmg*weapon.duoMul));
+      sHit(hit.crit); dmgPop("-"+hit.dmg+(hit.crit?" 爆头":""),hit.crit);
       $("hitmark").style.opacity=1; setTimeout(()=>$("hitmark").style.opacity=0,160);
       send({t:"hit",dmg:hit.dmg,crit:hit.crit,name:myName()});
       setTimeout(()=>send({t:"score",kills:G.kills,name:myName()}),600);
@@ -481,9 +554,16 @@ function fire(){
   }
   if(G.ammo===0) setTimeout(reload,350);
 }
-function reload(){ if(G.reloading||G.ammo===12) return; G.reloading=true; sReload(); updateHud();
-  setTimeout(()=>{G.ammo=12;G.reloading=false;updateHud();},1500); }
-$("fire").addEventListener("pointerdown",e=>{e.preventDefault();fire();});
+function reload(){ if(G.reloading||G.ammo===weapon.mag) return; G.reloading=true; sReload(); updateHud();
+  const w=weapon; setTimeout(()=>{ if(weapon===w){G.ammo=w.mag;G.reloading=false;updateHud();} },w.reloadMs); }
+let autoTimer=null;
+$("fire").addEventListener("pointerdown",e=>{e.preventDefault();fire();
+  if(weapon.auto){ clearInterval(autoTimer);
+    autoTimer=setInterval(fire,weapon.rate); }});
+const stopAuto=()=>{ clearInterval(autoTimer); autoTimer=null; };
+$("fire").addEventListener("pointerup",stopAuto);
+$("fire").addEventListener("pointercancel",stopAuto);
+$("fire").addEventListener("pointerleave",stopAuto);
 $("reloadBtn").onclick=reload;
 $("debugBtn").onclick=()=>{G.debug=!G.debug;$("debugBtn").textContent="骨骼框："+(G.debug?"开":"关");};
 let aiming=false;
@@ -805,11 +885,11 @@ function drawFX(ctx,dt){
     ctx.strokeStyle=`rgba(255,255,255,${.9*k})`; ctx.lineWidth=1;
     ctx.beginPath(); ctx.moveTo(t.x0,t.y0); ctx.lineTo(t.x1,t.y1); ctx.stroke(); }
   // muzzle flash
-  if(now-FX.muzzle<70){ const mx=innerWidth/2,my=innerHeight-70;
-    const mg=ctx.createRadialGradient(mx,my,2,mx,my,54);
+  if(now-FX.muzzle<70){ const mx=innerWidth/2,my=innerHeight-70,ms=FX.muzzleSize||54;
+    const mg=ctx.createRadialGradient(mx,my,2,mx,my,ms);
     mg.addColorStop(0,"rgba(255,255,230,.95)"); mg.addColorStop(.4,"rgba(255,180,60,.7)");
     mg.addColorStop(1,"rgba(255,120,30,0)");
-    ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,54,0,7); ctx.fill(); }
+    ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(mx,my,ms,0,7); ctx.fill(); }
   // shockwave rings
   FX.rings=FX.rings.filter(r=>now-r.at<380);
   for(const r of FX.rings){ const k=(now-r.at)/380;
@@ -844,12 +924,47 @@ function drawFX(ctx,dt){
     ctx.fillText(`🔥 ${FX.combo} 连击`,innerWidth/2,110); ctx.shadowBlur=0; }
 }
 
+/* weapon viewmodel silhouette, bottom center-right, kickback on fire */
+function drawGun(ctx){
+  if(!G.playing) return;
+  gunKick*=.78; if(gunKick<.1)gunKick=0;
+  bloom*=.90; if(bloom<.2)bloom=0;
+  const ring=document.querySelector("#cross .ring");
+  if(ring) ring.style.inset=(14-bloom*.45)+"px";  // crosshair spread bloom
+  const cx=innerWidth*.58, by=innerHeight+6+gunKick*1.4, k=gunKick;
+  ctx.save(); ctx.translate(cx,by); ctx.rotate(-.06-k*.004);
+  ctx.fillStyle="rgba(16,20,25,.92)"; ctx.strokeStyle="rgba(255,255,255,.28)"; ctx.lineWidth=1.6;
+  const P=pts=>{ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+    ctx.closePath();ctx.fill();ctx.stroke();};
+  if(weapon.id==="pistol"){
+    P([[-70,-118],[-6,-126],[2,-104],[-34,-96],[-40,-38],[-78,-30],[-84,-92]]); // slide+frame
+    P([[-78,-30],[-40,-38],[-30,0],[-66,0]]);                                      // grip
+    ctx.fillStyle="rgba(255,122,26,.9)"; ctx.fillRect(-72,-122,52,5);
+  }else if(weapon.id==="rifle"){
+    P([[-150,-108],[-30,-118],[26,-108],[30,-88],[-60,-80],[-120,-84],[-150,-92]]); // receiver+barrel
+    P([[-66,-80],[-44,-80],[-38,-34],[-60,-30]]);                                     // magazine
+    P([[-120,-84],[-96,-82],[-88,-40],[-112,-36]]);                                   // grip
+    P([[8,-128],[30,-128],[30,-110],[8,-110]]);                                       // sight
+    ctx.fillStyle="rgba(255,122,26,.9)"; ctx.fillRect(-148,-112,86,5);
+  }else{ // machine gun: bulky body, big drum, bipod
+    P([[-170,-116],[-20,-128],[36,-114],[40,-84],[-70,-74],[-150,-80],[-172,-96]]);
+    ctx.beginPath(); ctx.arc(-78,-52,30,0,7); ctx.fill(); ctx.stroke();               // drum mag
+    P([[-140,-80],[-116,-78],[-108,-38],[-132,-34]]);
+    P([[14,-140],[40,-140],[40,-118],[14,-118]]);
+    ctx.strokeStyle="rgba(16,20,25,.92)"; ctx.lineWidth=7; ctx.lineCap="round";
+    ctx.beginPath(); ctx.moveTo(-150,-84); ctx.lineTo(-176,-30);
+    ctx.moveTo(-150,-84); ctx.lineTo(-124,-30); ctx.stroke();                          // bipod
+    ctx.fillStyle="rgba(255,209,102,.9)"; ctx.fillRect(-168,-120,100,6);
+  }
+  ctx.restore();
+}
+
 /* ---------- solo drones ---------- */
 const solo={score:0,wave:0,drones:[],toSpawn:0,spawnAt:0};
 function startSolo(){
   audio(); requestGyro(); tryLandscapeLock(); captureRef(); AR.dragYaw=0; AR.dragPitch=0; G.mode="solo";
   startCam().then(ok=>{ if(!ok) setStatus("摄像头没开也能玩：无人机出现在画面上，点它或准星对准开火。"); });
-  G.playing=true;G.hp=100;G.ammo=12;G.dead=false;solo.score=0;solo.wave=0;solo.drones=[];
+  G.playing=true;G.hp=100;G.ammo=weapon.mag;G.dead=false;solo.score=0;solo.wave=0;solo.drones=[];
   show(null);$("hud").classList.remove("hidden");$("poseHint").classList.add("hidden");
   nextWave(); updateHud(); startLoop();
   setTimeout(()=>{ if(G.playing&&G.mode==="solo"&&!AR.gyroOn) banner("未开启方向感应：拖动屏幕瞄准",2200); },1600);
@@ -860,7 +975,7 @@ function nextWave(){ solo.wave++; solo.toSpawn=3+solo.wave; solo.spawnAt=Date.no
 function spawnDrone(){
   const ef=effHalfFov();
   solo.drones.push({wy:CAM.yaw+(Math.random()-.5)*2*(ef.h+5),wp:CAM.pitch+(Math.random()-.5)*2*Math.max(6,ef.v*.65),
-    r:16,hp:solo.wave>=3?2:1,maxHp:solo.wave>=3?2:1,elite:solo.wave>=3,lastSmoke:0,lastSpark:0,
+    r:16,hp:solo.wave>=3?60:30,maxHp:solo.wave>=3?60:30,elite:solo.wave>=3,lastSmoke:0,lastSpark:0,
     vx:(Math.random()-.5)*.05,vy:(Math.random()-.5)*.025,
     grow:.016+Math.random()*.012+solo.wave*.0015,hitFlash:0});
 }
@@ -902,20 +1017,25 @@ function drawDrones(ctx){
       gg.addColorStop(0,`rgba(255,70,40,${pulse})`); gg.addColorStop(1,"rgba(255,70,40,0)");
       ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(0,0,size*.42,0,7); ctx.fill(); }
     ctx.restore();
-    // segmented HP pips: one segment per max HP, stays visible until death
-    { const segW=20,gap=4,total=d.maxHp*segW+(d.maxHp-1)*gap;
+    // segmented HP pips: one segment per 15 HP, stays visible until death
+    { const segs=Math.ceil(d.maxHp/15),segW=20,gap=4,total=segs*segW+(segs-1)*gap;
       const x0=p.x-total/2,y0=p.y-d.r*1.62;
-      for(let i=0;i<d.maxHp;i++){
+      for(let i=0;i<segs;i++){
         ctx.fillStyle="rgba(0,0,0,.5)"; ctx.fillRect(x0+i*(segW+gap)-1,y0-1,segW+2,8);
-        ctx.fillStyle=i<d.hp?(d.elite?"#ffd166":"#ff5a3c"):"rgba(255,255,255,.16)";
-        ctx.fillRect(x0+i*(segW+gap),y0,segW,6); } }
+        ctx.fillStyle="rgba(255,255,255,.16)"; ctx.fillRect(x0+i*(segW+gap),y0,segW,6);
+        const fill=Math.max(0,Math.min(1,(d.hp-i*15)/15));
+        if(fill>0){ ctx.fillStyle=d.elite?"#ffd166":"#ff5a3c";
+          ctx.fillRect(x0+i*(segW+gap),y0,segW*fill,6); } } }
   }
   drawFX(ctx,1/60);
   ctx.restore();
 }
 function soloShoot(tx,ty){
-  const cx=tx??innerWidth/2, cy=ty??innerHeight/2, now=Date.now();
-  FX.muzzle=now; sGun(); FX.shake=Math.max(FX.shake,3);
+  const now=Date.now(), sp=weapon.spread+bloom;
+  const cx=(tx??innerWidth/2)+(Math.random()+Math.random()-1)*sp,
+        cy=(ty??innerHeight/2)+(Math.random()+Math.random()-1)*sp;
+  FX.muzzle=now; FX.muzzleSize=weapon.muzzle; sWeapon();
+  FX.shake=Math.max(FX.shake,weapon.recoil);
   let best=null,bd=1e9,bp=null;
   for(const d of solo.drones){ const p=project(d.wy,d.wp);
     const dist=p.on?Math.hypot(cx-p.x,cy-p.y):1e9;
@@ -923,7 +1043,8 @@ function soloShoot(tx,ty){
   FX.tracers.push({x0:innerWidth/2,y0:innerHeight-70,
     x1:best?bp.x:cx,y1:best?bp.y:cy,at:now});
   if(!best) return;
-  best.hp--; best.hitFlash=now+130;
+  best.hp-=weapon.dmg; best.hitFlash=now+130;
+  dmgPop("-"+weapon.dmg,false);
   best.kvx=(best.kvx||0)+(bp.x<innerWidth/2?-7:7);      // knockback wobble
   best.wy+=wrap180(best.wy-CAM.yaw)>0?1.6:-1.6; best.wp+=1.1;
   burst(bp.x,bp.y,16,["#ffd166","#ff9f43","#ffffff"],230,.4,3,500);
@@ -969,8 +1090,11 @@ document.addEventListener("pointerup",e=>{
   if(!ptrStart) return;
   const tap=!ptrStart.moved&&Date.now()-ptrStart.t<400;
   ptrStart=null;
-  if(tap&&G.mode==="solo"&&G.playing&&!e.target.closest("button,#calPanel")){
-    if(G.ammo>0&&!G.reloading){ G.ammo--; soloShoot(e.clientX,e.clientY); updateHud();
+  if(tap&&G.mode==="solo"&&G.playing&&!isPortrait&&!weaponMenuOpen&&!e.target.closest("button,#calPanel")){
+    const now=Date.now();
+    if(G.ammo>0&&!G.reloading&&now-G.lastShot>=weapon.rate){ G.lastShot=now; G.ammo--;
+      bloom=Math.min(30,bloom+weapon.spread*.55); gunKick=Math.min(16,gunKick+weapon.recoil*1.6);
+      soloShoot(e.clientX,e.clientY); updateHud();
       if(G.ammo===0) setTimeout(reload,350); } }
 });
 
@@ -981,7 +1105,7 @@ function startLoop(){
   pauseLastT=0;
   const tick=()=>{
     if(!G.playing) return;
-    if(isPortrait){  // landscape-v1: pause while portrait; shift deadlines
+    if(isPortrait||weaponMenuOpen){  // pause in portrait / weapon menu; shift deadlines
       const now=Date.now();
       if(pauseLastT){ const d=now-pauseLastT;
         G.endsAt+=d; G.invulnUntil+=d; solo.spawnAt+=d;
